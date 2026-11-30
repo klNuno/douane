@@ -264,9 +264,9 @@ struct Usage {
     /// Calls running, by the ticket [`Clients::call_started_on`] gave them.
     open: BTreeMap<u64, OpenCall>,
     next_ticket: u64,
-    /// Points of a rise given to a call while it ran, by its ticket: when it
-    /// ends, that much of its weight is already in the reading.
-    credits: BTreeMap<u64, Vec<((String, &'static str), f64)>>,
+    /// Points of the rises given to a call while it ran, by its ticket then
+    /// window: when it ends, that much of its weight is already in the reading.
+    credits: BTreeMap<u64, BTreeMap<(String, &'static str), f64>>,
     /// Points of ended calls the reading already holds, by (account, kind)
     /// then client, taken off their unseen estimate until the next rise that
     /// finished calls explain.
@@ -1007,7 +1007,7 @@ impl Clients {
                 usage.pending.remove(&key);
                 usage.paid.remove(&key);
                 for credits in usage.credits.values_mut() {
-                    credits.retain(|(k, _)| *k != key);
+                    credits.remove(&key);
                 }
                 window.reset = reading.reset;
                 window.used = 0.0;
@@ -1057,11 +1057,12 @@ impl Clients {
                 for (ticket, _) in usage.open.iter().filter(|(_, c)| {
                     c.account == account && family.is_none_or(|f| c.model.contains(f))
                 }) {
-                    usage
+                    *usage
                         .credits
                         .entry(*ticket)
                         .or_default()
-                        .push((key.clone(), delta / total));
+                        .entry(key.clone())
+                        .or_default() += delta / total;
                 }
             }
             if total > 0.0 {
@@ -1103,7 +1104,7 @@ impl Clients {
         usage.pending.retain(|(id, _), _| existing.contains(id));
         usage.paid.retain(|(id, _), _| existing.contains(id));
         for credits in usage.credits.values_mut() {
-            credits.retain(|((id, _), _)| existing.contains(id));
+            credits.retain(|(id, _), _| existing.contains(id));
         }
         usage.dirty |= usage.windows.len() != before;
     }
@@ -1562,6 +1563,37 @@ mod tests {
         // The rise gave it a point, but it cost a tenth: the rest stays unpaid.
         clients.call_finished(cheap, 0.1);
         clients.call_ended("a", Some(&large.id), 1.0);
+        let blocks = clients.share_blocks(Some(&large), &account("a"), Some(&reading), NOW, 0);
+        assert_eq!(blocks, Some(reset));
+    }
+
+    #[test]
+    fn two_rises_during_one_call_pay_no_more_than_its_cost() {
+        let (_dir, clients) = clients();
+        let (large, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 93.0)].into()),
+                ..named("large")
+            })
+            .unwrap();
+        clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 7.0)].into()),
+                ..named("small")
+            })
+            .unwrap();
+        let reset = NOW + 3 * 86_400;
+        clients.observe(&snapshot("a", 0.0, reset), NOW);
+        clients.call_ended("a", Some(&large.id), 90.0);
+        clients.observe(&snapshot("a", 90.0, reset), NOW);
+        let old = clients.call_started("a", Some(&large.id));
+        clients.observe(&snapshot("a", 91.0, reset), NOW);
+        let reading = snapshot("a", 92.0, reset);
+        clients.observe(&reading, NOW);
+        // Two points rose while it ran, but it cost one: one is paid.
+        clients.call_finished(old, 1.0);
+        let new = clients.call_started("a", Some(&large.id));
+        clients.call_finished(new, 1.0);
         let blocks = clients.share_blocks(Some(&large), &account("a"), Some(&reading), NOW, 0);
         assert_eq!(blocks, Some(reset));
     }
