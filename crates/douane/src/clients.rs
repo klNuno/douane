@@ -42,9 +42,6 @@ const RESET_TOLERANCE: i64 = 600;
 const NEW_WINDOW_DROP: f64 = 10.0;
 /// Sources may disagree by two points; a full reset must exceed that jitter.
 const ZERO_RESET_TOLERANCE: f64 = 2.0;
-/// Points of estimated, not yet read usage ignored before it counts: a
-/// reading is a whole percent, so up to a point always hides behind it.
-const UNSEEN_SLACK: f64 = 1.0;
 /// Points after which a learned rate halves its history, so it follows the
 /// account's recent calls rather than all of them.
 const RATE_HISTORY: f64 = 100.0;
@@ -263,11 +260,12 @@ struct Usage {
 
 impl Usage {
     /// Points each client has likely used on a window since its last rise,
-    /// from the weight of its finished calls and the window's learned rate,
-    /// minus the [`UNSEEN_SLACK`] a whole-percent reading always hides.
-    /// A provider can leave a reading stale for hours while calls go on (the
-    /// Fable week did so for a day): without this, shares would trust the
-    /// stale figure and let one client spend the others' part.
+    /// from the weight of its finished calls and the window's learned rate.
+    /// A reading rises as usage crosses a whole percent, so what was spent
+    /// after that rise is not in it yet: on 2026-11-29 shares that ignored
+    /// the first point of it let a busy client end 1.2 points inside the
+    /// parents' part. A provider can also leave a reading stale for hours
+    /// while calls go on (the Fable week did so for a day).
     fn unseen(&self, account: &str, kind: &'static str) -> BTreeMap<String, f64> {
         let key = (account.to_owned(), kind);
         let (Some(pending), Some(&(points, weight))) =
@@ -280,13 +278,12 @@ impl Usage {
         }
         let rate = points / weight;
         let total: f64 = pending.values().sum::<f64>() * rate;
-        if !total.is_finite() || total <= UNSEEN_SLACK {
+        if !total.is_finite() || total <= 0.0 {
             return BTreeMap::new();
         }
-        let keep = (total - UNSEEN_SLACK) / total;
         pending
             .iter()
-            .map(|(client, w)| (client.clone(), w * rate * keep))
+            .map(|(client, w)| (client.clone(), w * rate))
             .collect()
     }
 }
@@ -1134,19 +1131,11 @@ impl Clients {
                 .map(|(id, share)| (share - used_by(id)).max(0.0))
                 .sum()
         };
-        // A whole-percent reading may hide up to a point of what a client
-        // spent, never more than it spent: a busy client stops that much
-        // before what others still hold, an idle one keeps its whole share.
-        let guard = if free > 0.0 {
-            free + UNSEEN_SLACK.min(mine)
-        } else {
-            0.0
-        };
-        let remaining = (physical - guard).max(0.0);
+        let remaining = (physical - free).max(0.0);
         (
             mine,
             cap.map_or(remaining, |c| remaining.min(c)),
-            cap.is_some_and(|c| c <= 1e-9) || (free > 0.0 && physical <= guard + 1e-9),
+            cap.is_some_and(|c| c <= 1e-9) || (free > 0.0 && physical <= free + 1e-9),
         )
     }
 
@@ -1340,10 +1329,9 @@ mod tests {
     }
 
     #[test]
-    fn a_client_stops_a_point_before_the_others_reservations() {
-        // 2026-11-30: a busy 92 % holder ended 1.2 points past its share,
-        // inside a parent's 4 %, because a whole-percent reading hides up to
-        // a point of what was already spent.
+    fn calls_since_the_last_rise_count_in_full_against_the_others_part() {
+        // 2026-11-29: the first point spent after a rise was ignored, so a
+        // busy 92 % holder ended 1.2 points inside the parents' 8 %.
         let (_dir, clients) = clients();
         let (big, _) = clients
             .create(ClientPatch {
@@ -1359,48 +1347,20 @@ mod tests {
             .unwrap();
         let reset = NOW + 3 * 86_400;
         clients.observe(&snapshot("a", 0.0, reset), NOW);
+        // One unit of weight explains 90 points: 0.01 costs 0.9.
         clients.call_ended("a", Some(&big.id), 1.0);
-        let before = snapshot("a", 90.0, reset);
-        clients.observe(&before, NOW);
-        let blocks = |c: &Client, s: &QuotaSnapshot| {
-            clients.share_blocks(Some(c), &account("a"), Some(s), NOW, 0)
-        };
-        assert_eq!(blocks(&big, &before), None);
-        clients.call_ended("a", Some(&big.id), 1.0);
-        let near = snapshot("a", 91.0, reset);
-        clients.observe(&near, NOW);
-        assert_eq!(blocks(&big, &near), Some(reset));
-        assert_eq!(blocks(&small, &near), None);
-    }
-
-    #[test]
-    fn the_hidden_point_never_blocks_a_holder_that_spent_nothing() {
-        let (_dir, clients) = clients();
-        let (large, _) = clients
-            .create(ClientPatch {
-                shares: Some([("claude".into(), 99.0)].into()),
-                ..named("large")
-            })
-            .unwrap();
-        let (small, _) = clients
-            .create(ClientPatch {
-                shares: Some([("claude".into(), 1.0)].into()),
-                ..named("small")
-            })
-            .unwrap();
-        let reset = NOW + 3 * 86_400;
-        let fresh = snapshot("a", 0.0, reset);
-        clients.observe(&fresh, NOW);
-        let blocks = |c: &Client, s: &QuotaSnapshot| {
-            clients.share_blocks(Some(c), &account("a"), Some(s), NOW, 0)
-        };
-        assert_eq!(blocks(&small, &fresh), None);
-        assert_eq!(blocks(&large, &fresh), None);
-        clients.call_ended("a", Some(&large.id), 1.0);
-        let near = snapshot("a", 98.0, reset);
-        clients.observe(&near, NOW);
-        assert_eq!(blocks(&small, &near), None);
-        assert_eq!(blocks(&large, &near), Some(reset));
+        let reading = snapshot("a", 90.0, reset);
+        clients.observe(&reading, NOW);
+        let blocks =
+            |c: &Client| clients.share_blocks(Some(c), &account("a"), Some(&reading), NOW, 0);
+        clients.call_ended("a", Some(&big.id), 0.01);
+        clients.call_ended("a", Some(&big.id), 0.01);
+        // 1.8 points since the rise: 8.2 left, above the 8 small holds.
+        assert_eq!(blocks(&big), None);
+        clients.call_ended("a", Some(&big.id), 0.01);
+        // 2.7 points: 7.3 left, inside small's part.
+        assert_eq!(blocks(&big), Some(reset));
+        assert_eq!(blocks(&small), None);
     }
 
     #[test]
@@ -2036,10 +1996,9 @@ mod tests {
                 .remaining_percent
                 .unwrap()
         };
-        // Pote used 30 + 15 of its 50: 5 left. Moi may take 34 of the 40:
-        // the point a reading can hide stays beside pote's 5.
+        // Pote used 30 + 15 of its 50: 5 left. Moi may take 35 of the 40.
         assert!((bar(&pote) - 10.0).abs() < 1e-9);
-        assert!((bar(&moi) - 100.0 * 34.0 / 64.0).abs() < 1e-9);
+        assert!((bar(&moi) - 100.0 * 35.0 / 65.0).abs() < 1e-9);
         assert_eq!(blocks(&pote), None);
         // Once moi has taken them, pote still has its 5; then it is held back.
         clients.call_ended("x5", Some(&moi.id), 1.0);
