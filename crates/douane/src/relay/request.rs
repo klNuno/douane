@@ -642,7 +642,7 @@ impl RelayRequest {
         .await
         {
             Ok(v) => v,
-            Err(e) => return Err(error(refusal_status(&e), &e)),
+            Err(e) => return Err(refusal(&e)),
         };
         value["model"] = json!(model);
         // The Grok CLI repeats its model in a header, which gets the provider's id

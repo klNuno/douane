@@ -363,13 +363,22 @@ impl AppState {
     }
 }
 
+const SHARE_UNTIL: &str = " is used up until ";
+
+/// The reset a share refusal names, so its response can say when to retry.
+pub(crate) fn share_refusal_reset(message: &str) -> Option<time::OffsetDateTime> {
+    let rest = message.strip_prefix(crate::clients::SHARE_USED_UP)?;
+    let (_, until) = rest.split_once(SHARE_UNTIL)?;
+    crate::subscriptions::parse_timestamp(until.split(';').next()?)
+}
+
 fn share_refusal(pool: &str, reset: i64) -> String {
     let until = time::OffsetDateTime::from_unix_timestamp(reset)
         .ok()
         .map(crate::subscriptions::timestamp)
         .unwrap_or_default();
     format!(
-        "{} {pool} is used up until {until}; its overbooked share cap is reached or quota is reserved for other clients",
+        "{} {pool}{SHARE_UNTIL}{until}; its overbooked share cap is reached or quota is reserved for other clients",
         crate::clients::SHARE_USED_UP
     )
 }
