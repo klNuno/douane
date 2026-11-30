@@ -5,7 +5,7 @@ pub(crate) struct CallGuard {
     start: Instant,
     ledger: Arc<Ledger>,
     uncached_input: Option<u64>,
-    clients: Option<Arc<crate::clients::Clients>>,
+    clients: Option<(Arc<crate::clients::Clients>, u64)>,
 }
 impl CallGuard {
     pub fn new(ledger: Arc<Ledger>, account: &AccountCredential, model: &str) -> Self {
@@ -35,12 +35,12 @@ impl CallGuard {
         client: Option<&crate::clients::Client>,
     ) -> Self {
         self.call.client_id = client.map(|c| c.id.clone());
-        clients.call_started_on(
+        let ticket = clients.call_started_on(
             &self.call.account_id,
             self.call.client_id.as_deref(),
             &self.call.model,
         );
-        self.clients = Some(clients.clone());
+        self.clients = Some((clients.clone(), ticket));
         self
     }
     pub fn fail(&mut self, error: &str) {
@@ -118,13 +118,8 @@ impl Drop for CallGuard {
                 Some("client disconnected or upstream response was interrupted".into());
         }
         self.call.latency_ms = self.start.elapsed().as_millis() as u64;
-        if let Some(clients) = &self.clients {
-            clients.call_ended_on(
-                &self.call.account_id,
-                self.call.client_id.as_deref(),
-                crate::clients::call_weight(&self.call),
-                &self.call.model,
-            );
+        if let Some((clients, ticket)) = &self.clients {
+            clients.call_finished(*ticket, crate::clients::call_weight(&self.call));
         }
         self.ledger.record(std::mem::take(&mut self.call));
     }

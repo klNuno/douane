@@ -242,6 +242,12 @@ pub struct WindowUsage {
     pub observed_at: Option<String>,
 }
 
+struct OpenCall {
+    account: String,
+    client: String,
+    model: String,
+}
+
 #[derive(Default)]
 struct Usage {
     windows: Vec<WindowUsage>,
@@ -255,10 +261,16 @@ struct Usage {
     /// Points each window rose for the token weight that explained it, by
     /// (account, kind): what a unit of weight costs on that window.
     rates: BTreeMap<(String, &'static str), (f64, f64)>,
-    /// Points of a rise given to calls still running, by (account, kind) then
-    /// client: when they end, their weight is already in the reading for that
-    /// much. Cleared by the next rise that finished calls explain.
-    prepaid: BTreeMap<(String, &'static str), BTreeMap<String, f64>>,
+    /// Calls running, by the ticket [`Clients::call_started_on`] gave them.
+    open: BTreeMap<u64, OpenCall>,
+    next_ticket: u64,
+    /// Points of a rise given to a call while it ran, by its ticket: when it
+    /// ends, that much of its weight is already in the reading.
+    credits: BTreeMap<u64, Vec<((String, &'static str), f64)>>,
+    /// Points of ended calls the reading already holds, by (account, kind)
+    /// then client, taken off their unseen estimate until the next rise that
+    /// finished calls explain.
+    paid: BTreeMap<(String, &'static str), BTreeMap<String, f64>>,
     dirty: bool,
 }
 
@@ -281,11 +293,11 @@ impl Usage {
             return BTreeMap::new();
         }
         let rate = points / weight;
-        let prepaid = self.prepaid.get(&key);
+        let paid = self.paid.get(&key);
         pending
             .iter()
             .map(|(client, w)| {
-                let paid = prepaid.and_then(|p| p.get(client)).copied().unwrap_or(0.0);
+                let paid = paid.and_then(|p| p.get(client)).copied().unwrap_or(0.0);
                 (client.clone(), w * rate - paid)
             })
             .filter(|(_, points)| points.is_finite() && *points > 0.0)
@@ -322,6 +334,78 @@ fn kind_family(kind: &str) -> Option<&'static str> {
 /// Whether a window of this kind counts calls to `model`.
 fn kind_counts(kind: &str, model: &str) -> bool {
     kind_family(kind).is_none_or(|family| model.contains(family))
+}
+
+/// Ends `call`: its weight goes to the account-wide windows and to its
+/// family's weekly window, never to another family's. What a rise already
+/// gave it while it ran is paid, up to what its weight costs.
+fn end_call(usage: &mut Usage, ticket: Option<u64>, call: &OpenCall, weight: f64) {
+    let (account, client, model) = (
+        call.account.as_str(),
+        call.client.as_str(),
+        call.model.as_str(),
+    );
+    for (family, kind) in FAMILY_KINDS {
+        if !model.contains(family) {
+            continue;
+        }
+        let key = (account.to_owned(), kind);
+        if let Some(running) = usage.running_family.get_mut(&key) {
+            if let Some(count) = running.get_mut(client) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    running.remove(client);
+                }
+            }
+            if running.is_empty() {
+                usage.running_family.remove(&key);
+            }
+        }
+    }
+    if let Some(running) = usage.running.get_mut(account) {
+        if let Some(count) = running.get_mut(client) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                running.remove(client);
+            }
+        }
+        if running.is_empty() {
+            usage.running.remove(account);
+        }
+    }
+    if weight > 0.0 && weight.is_finite() {
+        let families = FAMILY_KINDS
+            .iter()
+            .filter(|(family, _)| model.contains(family))
+            .map(|(_, kind)| *kind);
+        for kind in ["five-hour", "daily", "weekly", "monthly"]
+            .into_iter()
+            .chain(families)
+        {
+            *usage
+                .pending
+                .entry((account.to_owned(), kind))
+                .or_default()
+                .entry(client.to_owned())
+                .or_default() += weight;
+        }
+    }
+    for (key, points) in ticket
+        .and_then(|t| usage.credits.remove(&t))
+        .unwrap_or_default()
+    {
+        let cost = usage
+            .rates
+            .get(&key)
+            .filter(|(p, w)| *p > 0.0 && *w > 0.0)
+            .map_or(points, |(p, w)| weight.max(0.0) * p / w);
+        *usage
+            .paid
+            .entry(key)
+            .or_default()
+            .entry(client.to_owned())
+            .or_default() += points.min(cost);
+    }
 }
 
 /// One shared window of a snapshot with known usage and reset.
@@ -774,13 +858,24 @@ impl Clients {
         self.change(merge)
     }
 
-    pub fn call_started(&self, account: &str, client: Option<&str>) {
-        self.call_started_on(account, client, "");
+    pub fn call_started(&self, account: &str, client: Option<&str>) -> u64 {
+        self.call_started_on(account, client, "")
     }
 
     /// A call to `model` starts: it also counts for its family's weekly window.
-    pub fn call_started_on(&self, account: &str, client: Option<&str>, model: &str) {
+    /// Its ticket ends it with [`Self::call_finished`].
+    pub fn call_started_on(&self, account: &str, client: Option<&str>, model: &str) -> u64 {
         let mut usage = self.usage();
+        usage.next_ticket += 1;
+        let ticket = usage.next_ticket;
+        usage.open.insert(
+            ticket,
+            OpenCall {
+                account: account.to_owned(),
+                client: client.unwrap_or("").to_owned(),
+                model: model.to_owned(),
+            },
+        );
         *usage
             .running
             .entry(account.to_owned())
@@ -797,62 +892,41 @@ impl Clients {
                     .or_default() += 1;
             }
         }
+        ticket
+    }
+
+    /// The call with this ticket ends with `weight`.
+    pub fn call_finished(&self, ticket: u64, weight: f64) {
+        let mut usage = self.usage();
+        if let Some(call) = usage.open.remove(&ticket) {
+            end_call(&mut usage, Some(ticket), &call, weight);
+        }
     }
 
     pub fn call_ended(&self, account: &str, client: Option<&str>, weight: f64) {
         self.call_ended_on(account, client, weight, "");
     }
 
-    /// A call to `model` ends: its weight goes to the account-wide windows
-    /// and to its family's weekly window, never to another family's.
+    /// A call to `model` ends without its ticket: the oldest such call that
+    /// runs ends, or one that never was counted as running.
     pub fn call_ended_on(&self, account: &str, client: Option<&str>, weight: f64, model: &str) {
-        let client = client.unwrap_or("");
+        let call = OpenCall {
+            account: account.to_owned(),
+            client: client.unwrap_or("").to_owned(),
+            model: model.to_owned(),
+        };
         let mut usage = self.usage();
-        for (family, kind) in FAMILY_KINDS {
-            if !model.contains(family) {
-                continue;
-            }
-            let key = (account.to_owned(), kind);
-            if let Some(running) = usage.running_family.get_mut(&key) {
-                if let Some(count) = running.get_mut(client) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        running.remove(client);
-                    }
-                }
-                if running.is_empty() {
-                    usage.running_family.remove(&key);
-                }
-            }
+        let ticket = usage
+            .open
+            .iter()
+            .find(|(_, c)| {
+                c.account == call.account && c.client == call.client && c.model == call.model
+            })
+            .map(|(ticket, _)| *ticket);
+        if let Some(ticket) = ticket {
+            usage.open.remove(&ticket);
         }
-        if let Some(running) = usage.running.get_mut(account) {
-            if let Some(count) = running.get_mut(client) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    running.remove(client);
-                }
-            }
-            if running.is_empty() {
-                usage.running.remove(account);
-            }
-        }
-        if weight > 0.0 && weight.is_finite() {
-            let families = FAMILY_KINDS
-                .iter()
-                .filter(|(family, _)| model.contains(family))
-                .map(|(_, kind)| *kind);
-            for kind in ["five-hour", "daily", "weekly", "monthly"]
-                .into_iter()
-                .chain(families)
-            {
-                *usage
-                    .pending
-                    .entry((account.to_owned(), kind))
-                    .or_default()
-                    .entry(client.to_owned())
-                    .or_default() += weight;
-            }
-        }
+        end_call(&mut usage, ticket, &call, weight);
     }
 
     /// Attributes each rise of the account's windows since the last reading.
@@ -931,7 +1005,10 @@ impl Clients {
                 // Old completions cannot charge a fresh budget. Other windows
                 // retain their weights until their own rise or reset.
                 usage.pending.remove(&key);
-                usage.prepaid.remove(&key);
+                usage.paid.remove(&key);
+                for credits in usage.credits.values_mut() {
+                    credits.retain(|(k, _)| *k != key);
+                }
                 window.reset = reading.reset;
                 window.used = 0.0;
                 window.clients.clear();
@@ -973,19 +1050,23 @@ impl Clients {
             };
             let total: f64 = weights.iter().map(|(_, w)| w).sum();
             if explained {
-                usage.prepaid.remove(&key);
+                usage.paid.remove(&key);
+            } else if total > 0.0 {
+                // Each running call holds its part of the rise until it ends.
+                let family = kind_family(reading.kind);
+                for (ticket, _) in usage.open.iter().filter(|(_, c)| {
+                    c.account == account && family.is_none_or(|f| c.model.contains(f))
+                }) {
+                    usage
+                        .credits
+                        .entry(*ticket)
+                        .or_default()
+                        .push((key.clone(), delta / total));
+                }
             }
             if total > 0.0 {
                 for (client, weight) in &weights {
                     *window.clients.entry(client.clone()).or_default() += delta * weight / total;
-                    if !explained {
-                        *usage
-                            .prepaid
-                            .entry(key.clone())
-                            .or_default()
-                            .entry(client.clone())
-                            .or_default() += delta * weight / total;
-                    }
                     if reading.kind == "weekly" {
                         if let Some((home, scale)) = borrowers.get(client) {
                             charges.push((home.clone(), client.clone(), delta * weight / total * scale));
@@ -1020,7 +1101,10 @@ impl Clients {
         let before = usage.windows.len();
         usage.windows.retain(|w| existing.contains(&w.account_id));
         usage.pending.retain(|(id, _), _| existing.contains(id));
-        usage.prepaid.retain(|(id, _), _| existing.contains(id));
+        usage.paid.retain(|(id, _), _| existing.contains(id));
+        for credits in usage.credits.values_mut() {
+            credits.retain(|((id, _), _)| existing.contains(id));
+        }
         usage.dirty |= usage.windows.len() != before;
     }
 
@@ -1417,6 +1501,69 @@ mod tests {
         // What runs after that rise still counts in full.
         clients.call_ended("a", Some(&large.id), 1.0);
         assert_eq!(blocks(), Some(reset));
+    }
+
+    #[test]
+    fn a_running_call_credit_never_hides_a_later_call() {
+        let (_dir, clients) = clients();
+        let (large, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 93.0)].into()),
+                ..named("large")
+            })
+            .unwrap();
+        clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 7.0)].into()),
+                ..named("small")
+            })
+            .unwrap();
+        let reset = NOW + 3 * 86_400;
+        clients.observe(&snapshot("a", 0.0, reset), NOW);
+        clients.call_ended("a", Some(&large.id), 91.0);
+        clients.observe(&snapshot("a", 91.0, reset), NOW);
+        // The point to 92 rises while call `old` runs.
+        let old = clients.call_started("a", Some(&large.id));
+        let reading = snapshot("a", 92.0, reset);
+        clients.observe(&reading, NOW);
+        let blocks = || clients.share_blocks(Some(&large), &account("a"), Some(&reading), NOW, 0);
+        // A call started after that rise ends first: its point is new.
+        let new = clients.call_started("a", Some(&large.id));
+        clients.call_finished(new, 1.0);
+        clients.observe(&reading, NOW);
+        assert_eq!(blocks(), Some(reset));
+        // The old call ends: its point was in the reading, nothing more.
+        clients.call_finished(old, 1.0);
+        assert_eq!(blocks(), Some(reset));
+    }
+
+    #[test]
+    fn a_credit_pays_no_more_than_its_call_cost() {
+        let (_dir, clients) = clients();
+        let (large, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 93.0)].into()),
+                ..named("large")
+            })
+            .unwrap();
+        clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 7.0)].into()),
+                ..named("small")
+            })
+            .unwrap();
+        let reset = NOW + 3 * 86_400;
+        clients.observe(&snapshot("a", 0.0, reset), NOW);
+        clients.call_ended("a", Some(&large.id), 91.0);
+        clients.observe(&snapshot("a", 91.0, reset), NOW);
+        let cheap = clients.call_started("a", Some(&large.id));
+        let reading = snapshot("a", 92.0, reset);
+        clients.observe(&reading, NOW);
+        // The rise gave it a point, but it cost a tenth: the rest stays unpaid.
+        clients.call_finished(cheap, 0.1);
+        clients.call_ended("a", Some(&large.id), 1.0);
+        let blocks = clients.share_blocks(Some(&large), &account("a"), Some(&reading), NOW, 0);
+        assert_eq!(blocks, Some(reset));
     }
 
     #[test]
