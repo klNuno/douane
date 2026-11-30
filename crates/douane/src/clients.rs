@@ -1134,9 +1134,14 @@ impl Clients {
                 .map(|(id, share)| (share - used_by(id)).max(0.0))
                 .sum()
         };
-        // What others still hold also keeps the point a whole-percent reading
-        // may hide, so a busy client stops before it reaches their part.
-        let guard = if free > 0.0 { free + UNSEEN_SLACK } else { 0.0 };
+        // A whole-percent reading may hide up to a point of what a client
+        // spent, never more than it spent: a busy client stops that much
+        // before what others still hold, an idle one keeps its whole share.
+        let guard = if free > 0.0 {
+            free + UNSEEN_SLACK.min(mine)
+        } else {
+            0.0
+        };
         let remaining = (physical - guard).max(0.0);
         (
             mine,
@@ -1366,6 +1371,36 @@ mod tests {
         clients.observe(&near, NOW);
         assert_eq!(blocks(&big, &near), Some(reset));
         assert_eq!(blocks(&small, &near), None);
+    }
+
+    #[test]
+    fn the_hidden_point_never_blocks_a_holder_that_spent_nothing() {
+        let (_dir, clients) = clients();
+        let (large, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 99.0)].into()),
+                ..named("large")
+            })
+            .unwrap();
+        let (small, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 1.0)].into()),
+                ..named("small")
+            })
+            .unwrap();
+        let reset = NOW + 3 * 86_400;
+        let fresh = snapshot("a", 0.0, reset);
+        clients.observe(&fresh, NOW);
+        let blocks = |c: &Client, s: &QuotaSnapshot| {
+            clients.share_blocks(Some(c), &account("a"), Some(s), NOW, 0)
+        };
+        assert_eq!(blocks(&small, &fresh), None);
+        assert_eq!(blocks(&large, &fresh), None);
+        clients.call_ended("a", Some(&large.id), 1.0);
+        let near = snapshot("a", 98.0, reset);
+        clients.observe(&near, NOW);
+        assert_eq!(blocks(&small, &near), None);
+        assert_eq!(blocks(&large, &near), Some(reset));
     }
 
     #[test]
