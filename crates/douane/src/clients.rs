@@ -255,6 +255,10 @@ struct Usage {
     /// Points each window rose for the token weight that explained it, by
     /// (account, kind): what a unit of weight costs on that window.
     rates: BTreeMap<(String, &'static str), (f64, f64)>,
+    /// Points of a rise given to calls still running, by (account, kind) then
+    /// client: when they end, their weight is already in the reading for that
+    /// much. Cleared by the next rise that finished calls explain.
+    prepaid: BTreeMap<(String, &'static str), BTreeMap<String, f64>>,
     dirty: bool,
 }
 
@@ -277,13 +281,14 @@ impl Usage {
             return BTreeMap::new();
         }
         let rate = points / weight;
-        let total: f64 = pending.values().sum::<f64>() * rate;
-        if !total.is_finite() || total <= 0.0 {
-            return BTreeMap::new();
-        }
+        let prepaid = self.prepaid.get(&key);
         pending
             .iter()
-            .map(|(client, w)| (client.clone(), w * rate))
+            .map(|(client, w)| {
+                let paid = prepaid.and_then(|p| p.get(client)).copied().unwrap_or(0.0);
+                (client.clone(), w * rate - paid)
+            })
+            .filter(|(_, points)| points.is_finite() && *points > 0.0)
             .collect()
     }
 }
@@ -926,6 +931,7 @@ impl Clients {
                 // Old completions cannot charge a fresh budget. Other windows
                 // retain their weights until their own rise or reset.
                 usage.pending.remove(&key);
+                usage.prepaid.remove(&key);
                 window.reset = reading.reset;
                 window.used = 0.0;
                 window.clients.clear();
@@ -939,6 +945,10 @@ impl Clients {
             if delta <= 1e-9 {
                 continue;
             }
+            let explained = usage
+                .pending
+                .get(&key)
+                .is_some_and(|pending| !pending.is_empty());
             let weights: Vec<(String, f64)> = match usage.pending.remove(&key) {
                 Some(pending) if !pending.is_empty() => {
                     let weight: f64 = pending.values().sum();
@@ -962,9 +972,20 @@ impl Clients {
                 _ => running.clone(),
             };
             let total: f64 = weights.iter().map(|(_, w)| w).sum();
+            if explained {
+                usage.prepaid.remove(&key);
+            }
             if total > 0.0 {
                 for (client, weight) in &weights {
                     *window.clients.entry(client.clone()).or_default() += delta * weight / total;
+                    if !explained {
+                        *usage
+                            .prepaid
+                            .entry(key.clone())
+                            .or_default()
+                            .entry(client.clone())
+                            .or_default() += delta * weight / total;
+                    }
                     if reading.kind == "weekly" {
                         if let Some((home, scale)) = borrowers.get(client) {
                             charges.push((home.clone(), client.clone(), delta * weight / total * scale));
@@ -999,6 +1020,7 @@ impl Clients {
         let before = usage.windows.len();
         usage.windows.retain(|w| existing.contains(&w.account_id));
         usage.pending.retain(|(id, _), _| existing.contains(id));
+        usage.prepaid.retain(|(id, _), _| existing.contains(id));
         usage.dirty |= usage.windows.len() != before;
     }
 
@@ -1361,6 +1383,40 @@ mod tests {
         // 2.7 points: 7.3 left, inside small's part.
         assert_eq!(blocks(&big), Some(reset));
         assert_eq!(blocks(&small), None);
+    }
+
+    #[test]
+    fn a_rise_given_to_a_running_call_is_not_counted_again_when_it_ends() {
+        let (_dir, clients) = clients();
+        let (large, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 93.0)].into()),
+                ..named("large")
+            })
+            .unwrap();
+        clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 7.0)].into()),
+                ..named("small")
+            })
+            .unwrap();
+        let reset = NOW + 3 * 86_400;
+        clients.observe(&snapshot("a", 0.0, reset), NOW);
+        clients.call_ended("a", Some(&large.id), 91.0);
+        clients.observe(&snapshot("a", 91.0, reset), NOW);
+        // The next point rises while a call runs: it is that call's.
+        clients.call_started("a", Some(&large.id));
+        let reading = snapshot("a", 92.0, reset);
+        clients.observe(&reading, NOW);
+        let blocks = || clients.share_blocks(Some(&large), &account("a"), Some(&reading), NOW, 0);
+        assert_eq!(blocks(), None);
+        clients.call_ended("a", Some(&large.id), 1.0);
+        clients.observe(&reading, NOW);
+        // 92 of its 93 are spent, not 93: the ended call is in the reading.
+        assert_eq!(blocks(), None);
+        // What runs after that rise still counts in full.
+        clients.call_ended("a", Some(&large.id), 1.0);
+        assert_eq!(blocks(), Some(reset));
     }
 
     #[test]
