@@ -31,6 +31,23 @@ pub(crate) fn refusal_status(message: &str) -> StatusCode {
     }
 }
 
+/// A refused choice as a response. A spent client share stays spent until
+/// its window resets: `retry-after` names that wait and `x-should-retry:
+/// false` tells the Anthropic and OpenAI SDKs (Claude Code, Codex) to stop
+/// now instead of retrying for minutes.
+pub(crate) fn refusal(message: &str) -> Response {
+    let mut response = error(refusal_status(message), message);
+    if let Some(reset) = crate::state::share_refusal_reset(message) {
+        let wait = (reset - time::OffsetDateTime::now_utc())
+            .whole_seconds()
+            .max(1);
+        let headers = response.headers_mut();
+        headers.insert(header::RETRY_AFTER, header::HeaderValue::from(wait));
+        headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
+    }
+    response
+}
+
 pub fn error(status: StatusCode, message: &str) -> Response {
     (
         status,

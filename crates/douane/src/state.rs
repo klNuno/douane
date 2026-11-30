@@ -26,6 +26,7 @@ pub(crate) use models::catalog;
 pub(crate) use models::{CodexEntry, catalog_rank, tier_id};
 pub use models::{Model, ModelCapabilities, ModelListing, SpeedCapability, SpeedOption};
 pub use quotas::reserve_reached_in;
+pub(crate) use routing::share_refusal_reset;
 
 pub struct AppState {
     pub config: RwLock<Config>,
@@ -349,6 +350,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 429);
+        // A spent share stays spent until the window resets: SDK clients
+        // (Claude Code, Codex) must stop at once instead of retrying for minutes.
+        let headers = response.headers();
+        assert_eq!(headers["x-should-retry"], "false");
+        let wait: i64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+        let reset = crate::subscriptions::parse_timestamp("2099-01-08T00:00:00Z").unwrap();
+        let expected = reset.unix_timestamp() - time::OffsetDateTime::now_utc().unix_timestamp();
+        assert!(
+            (expected - 60..=expected).contains(&wait),
+            "{wait} vs {expected}"
+        );
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&bytes).contains("overbooked share cap"));
     }

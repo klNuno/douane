@@ -1134,11 +1134,14 @@ impl Clients {
                 .map(|(id, share)| (share - used_by(id)).max(0.0))
                 .sum()
         };
-        let remaining = (physical - free).max(0.0);
+        // What others still hold also keeps the point a whole-percent reading
+        // may hide, so a busy client stops before it reaches their part.
+        let guard = if free > 0.0 { free + UNSEEN_SLACK } else { 0.0 };
+        let remaining = (physical - guard).max(0.0);
         (
             mine,
             cap.map_or(remaining, |c| remaining.min(c)),
-            cap.is_some_and(|c| c <= 1e-9) || (free > 0.0 && physical <= free + 1e-9),
+            cap.is_some_and(|c| c <= 1e-9) || (free > 0.0 && physical <= guard + 1e-9),
         )
     }
 
@@ -1329,6 +1332,40 @@ mod tests {
             clients.share_blocks(Some(&unshared), &account("a"), Some(&full), NOW, 0),
             Some(reset)
         );
+    }
+
+    #[test]
+    fn a_client_stops_a_point_before_the_others_reservations() {
+        // 2026-11-30: a busy 92 % holder ended 1.2 points past its share,
+        // inside a parent's 4 %, because a whole-percent reading hides up to
+        // a point of what was already spent.
+        let (_dir, clients) = clients();
+        let (big, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 92.0)].into()),
+                ..named("big")
+            })
+            .unwrap();
+        let (small, _) = clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 8.0)].into()),
+                ..named("small")
+            })
+            .unwrap();
+        let reset = NOW + 3 * 86_400;
+        clients.observe(&snapshot("a", 0.0, reset), NOW);
+        clients.call_ended("a", Some(&big.id), 1.0);
+        let before = snapshot("a", 90.0, reset);
+        clients.observe(&before, NOW);
+        let blocks = |c: &Client, s: &QuotaSnapshot| {
+            clients.share_blocks(Some(c), &account("a"), Some(s), NOW, 0)
+        };
+        assert_eq!(blocks(&big, &before), None);
+        clients.call_ended("a", Some(&big.id), 1.0);
+        let near = snapshot("a", 91.0, reset);
+        clients.observe(&near, NOW);
+        assert_eq!(blocks(&big, &near), Some(reset));
+        assert_eq!(blocks(&small, &near), None);
     }
 
     #[test]
@@ -1964,9 +2001,10 @@ mod tests {
                 .remaining_percent
                 .unwrap()
         };
-        // Pote used 30 + 15 of its 50: 5 left. Moi may take 35 of the 40.
+        // Pote used 30 + 15 of its 50: 5 left. Moi may take 34 of the 40:
+        // the point a reading can hide stays beside pote's 5.
         assert!((bar(&pote) - 10.0).abs() < 1e-9);
-        assert!((bar(&moi) - 100.0 * 35.0 / 65.0).abs() < 1e-9);
+        assert!((bar(&moi) - 100.0 * 34.0 / 64.0).abs() < 1e-9);
         assert_eq!(blocks(&pote), None);
         // Once moi has taken them, pote still has its 5; then it is held back.
         clients.call_ended("x5", Some(&moi.id), 1.0);
