@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # cargo-chef builds the dependencies in their own layer, so a source change
 # reuses them from the build cache instead of compiling every crate again.
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1.99.1-slim-trixie@sha256:b22df2bf8abec048f46a6505c9303e2c8c0a8e22d21181f8b803b9ad5593ba99 AS chef
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100.0-slim-trixie@sha256:4d92a0744e1fc09016839c7658af38a00157c8d542a1684b32ce60f9a364fd31 AS chef
 WORKDIR /src
 
 FROM chef AS planner
@@ -21,7 +21,7 @@ RUN cargo build --release --locked --bin douane --bin douanectl \
     && cp target/release/douane target/release/douanectl /out/
 
 # glibc, libgcc and CA certificates, no shell, uid 65532.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 COPY --from=build /out/douane /out/douanectl /usr/local/bin/
 COPY --from=build --chown=65532:65532 /out/data /data
 COPY LICENSE /usr/share/doc/douane/LICENSE
