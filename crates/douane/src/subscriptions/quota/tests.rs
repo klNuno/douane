@@ -2848,3 +2848,61 @@ async fn fresh_zero_with_inherited_reset_is_recorded_for_confirmed_reset() {
         .expect("zero with inherited reset_at must be tracked");
     assert_eq!(zero.window.reset_at.as_deref(), Some(reset.as_str()));
 }
+
+#[tokio::test]
+async fn google_verification_without_a_link_asks_load_code_assist_for_it() {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+    let summary = store
+        .import(
+            json!({"type":"antigravity","access_token":"fixture","project_id":"fixture-project"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let account = store.get(&summary.id).await.unwrap();
+    let mut service = QuotaService::new(reqwest::Client::new(), store.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    service.google_codeassist_url = format!("http://{}/v1internal", listener.local_addr().unwrap());
+    let challenge = "https://accounts.google.com/signin/continue?challenge=private-fixture";
+    let upstream = tokio::spawn(async move {
+        let router = Router::new().route(
+            "/v1internal:loadCodeAssist",
+            post(
+                move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture");
+                    assert_eq!(body["cloudaicompanionProject"], "fixture-project");
+                    assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
+                    Json(json!({
+                        "currentTier":{"id":"free-tier"},
+                        "ineligibleTiers":[{"reasonCode":"VALIDATION_REQUIRED","validationUrl":challenge}]
+                    }))
+                },
+            ),
+        );
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let error = service
+        .with_verification_link(&account, SubscriptionError::verification_required(None))
+        .await;
+    assert_eq!(error.verification_url(), Some(challenge));
+    let snapshot = service
+        .complete_refresh(&summary.id, &account, Err(error), Trigger::Manual)
+        .await
+        .unwrap();
+    assert!(snapshot.verification_required);
+    assert!(snapshot.verification_available);
+    assert_eq!(
+        service.verification_url(&summary.id).await.as_deref(),
+        Some(challenge)
+    );
+
+    let other = service
+        .with_verification_link(&account, SubscriptionError::Upstream(500))
+        .await;
+    assert!(matches!(other, SubscriptionError::Upstream(500)));
+    upstream.abort();
+}
