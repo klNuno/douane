@@ -1,5 +1,34 @@
 use super::*;
 impl QuotaService {
+    /// Completes a Google verification refusal that came without its link.
+    pub(super) async fn with_verification_link(
+        &self,
+        account: &AccountCredential,
+        error: SubscriptionError,
+    ) -> SubscriptionError {
+        if !error.is_verification_required() || error.verification_url().is_some() {
+            return error;
+        }
+        match super::super::google::verification_link(
+            &self.client,
+            &self.google_codeassist_url,
+            account.provider,
+            &account.access_token,
+            account.project_id.as_deref(),
+        )
+        .await
+        {
+            Some(url) => SubscriptionError::verification_required(Some(&url)),
+            None => {
+                tracing::warn!(
+                    account = account.id,
+                    "Google asks for account verification without a usable link"
+                );
+                error
+            }
+        }
+    }
+
     pub(super) async fn fetch_billing(
         &self,
         account: &AccountCredential,
@@ -101,9 +130,13 @@ impl QuotaService {
                         .ok_or(SubscriptionError::InvalidImport(
                             "missing Google project ID",
                         ))?;
-                let (value, observed) = send_json_received(self.client.post("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")
+                let result = send_json_received(self.client.post("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")
                     .bearer_auth(&account.access_token).header("User-Agent", antigravity_user_agent())
-                    .json(&json!({"project":project}))).await?;
+                    .json(&json!({"project":project}))).await;
+                let (value, observed) = match result {
+                    Ok(read) => read,
+                    Err(error) => return Err(self.with_verification_link(account, error).await),
+                };
                 let windows = parse_antigravity(&value, observed);
                 (value, windows, observed)
             }
@@ -115,14 +148,18 @@ impl QuotaService {
                         .ok_or(SubscriptionError::InvalidImport(
                             "missing Google project ID",
                         ))?;
-                let (value, observed) = send_json_received(
+                let result = send_json_received(
                     self.client
                         .post("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota")
                         .bearer_auth(&account.access_token)
                         .header("User-Agent", crate::relay::GEMINI_USER_AGENT)
                         .json(&json!({"project":project})),
                 )
-                .await?;
+                .await;
+                let (value, observed) = match result {
+                    Ok(read) => read,
+                    Err(error) => return Err(self.with_verification_link(account, error).await),
+                };
                 let windows = parse_gemini(&value, observed);
                 (value, windows, observed)
             }

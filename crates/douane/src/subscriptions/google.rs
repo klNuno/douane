@@ -241,26 +241,15 @@ impl GoogleOAuth {
         access: &str,
         project: Option<&str>,
     ) -> Result<(String, Option<String>), SubscriptionError> {
-        let metadata = if provider == SubscriptionProvider::Antigravity {
-            json!({"ideType":"ANTIGRAVITY"})
-        } else {
-            json!({"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"})
-        };
-        let mut body = json!({"metadata":metadata});
-        if let Some(project) = project {
-            body["cloudaicompanionProject"] = json!(project);
-        }
-        let mut request = self
-            .client
-            .post(format!("{}:loadCodeAssist", self.codeassist_url))
-            .bearer_auth(access)
-            .json(&body);
-        if provider == SubscriptionProvider::Antigravity {
-            request = request.header("User-Agent", antigravity_user_agent());
-        } else {
-            request = request.header("User-Agent", crate::relay::GEMINI_USER_AGENT);
-        }
-        let loaded = send_json(request).await?;
+        let metadata = client_metadata(provider);
+        let loaded = send_json(load_code_assist(
+            &self.client,
+            &self.codeassist_url,
+            provider,
+            access,
+            project,
+        ))
+        .await?;
         if let Some(error) = load_verification_error(&loaded) {
             return Err(error);
         }
@@ -459,17 +448,83 @@ fn diagnostic_enum(value: Option<&Value>, known: &'static [&'static str]) -> &'s
     }
 }
 
+fn client_metadata(provider: SubscriptionProvider) -> Value {
+    if provider == SubscriptionProvider::Antigravity {
+        json!({"ideType":"ANTIGRAVITY"})
+    } else {
+        json!({"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"})
+    }
+}
+
+fn load_code_assist(
+    client: &reqwest::Client,
+    codeassist_url: &str,
+    provider: SubscriptionProvider,
+    access: &str,
+    project: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut body = json!({"metadata":client_metadata(provider)});
+    if let Some(project) = project {
+        body["cloudaicompanionProject"] = json!(project);
+    }
+    let user_agent = if provider == SubscriptionProvider::Antigravity {
+        antigravity_user_agent()
+    } else {
+        crate::relay::GEMINI_USER_AGENT
+    };
+    client
+        .post(format!("{codeassist_url}:loadCodeAssist"))
+        .bearer_auth(access)
+        .header("User-Agent", user_agent)
+        .json(&body)
+}
+
+/// Quota endpoints can refuse a blocked account without the verification
+/// link. Google's own clients take it from `loadCodeAssist`: a refusal that
+/// carries it, or the blocked tier's `validationUrl`.
+pub(crate) async fn verification_link(
+    client: &reqwest::Client,
+    codeassist_url: &str,
+    provider: SubscriptionProvider,
+    access: &str,
+    project: Option<&str>,
+) -> Option<String> {
+    match send_json(load_code_assist(
+        client,
+        codeassist_url,
+        provider,
+        access,
+        project,
+    ))
+    .await
+    {
+        Ok(loaded) => validation_url(&loaded),
+        Err(error) => error.verification_url().map(str::to_owned),
+    }
+}
+
+fn blocked_tiers(value: &Value) -> impl Iterator<Item = &Value> {
+    value
+        .get("ineligibleTiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tier| tier["reasonCode"] == "VALIDATION_REQUIRED")
+}
+
+fn validation_url(value: &Value) -> Option<String> {
+    blocked_tiers(value)
+        .filter_map(|tier| tier.get("validationUrl").and_then(Value::as_str))
+        .find_map(super::oauth::validate_google_verification_url)
+}
+
 fn load_verification_error(value: &Value) -> Option<SubscriptionError> {
     if value.get("currentTier").is_some_and(Value::is_object) {
         return None;
     }
-    let blocked = value
-        .get("ineligibleTiers")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|tier| tier["reasonCode"] == "VALIDATION_REQUIRED")?;
+    blocked_tiers(value).next()?;
     Some(SubscriptionError::verification_required(
-        blocked.get("validationUrl").and_then(Value::as_str),
+        validation_url(value).as_deref(),
     ))
 }
 

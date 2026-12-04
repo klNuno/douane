@@ -60,6 +60,9 @@ pub struct QuotaService {
     pub(crate) claude_api: String,
     /// ChatGPT's Codex usage endpoint; tests use a loopback.
     pub(crate) codex_usage_url: String,
+    /// Code Assist API base asked for a missing verification link; tests use
+    /// a loopback.
+    pub(crate) google_codeassist_url: String,
     #[cfg(test)]
     billing_test_origin: Option<String>,
 }
@@ -94,6 +97,7 @@ impl QuotaService {
             copilot_user_url: "https://api.github.com/copilot_internal/user".into(),
             claude_api: "https://api.anthropic.com".into(),
             codex_usage_url: "https://chatgpt.com/backend-api/wham/usage".into(),
+            google_codeassist_url: "https://cloudcode-pa.googleapis.com/v1internal".into(),
             #[cfg(test)]
             billing_test_origin: None,
         }
