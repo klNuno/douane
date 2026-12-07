@@ -191,6 +191,7 @@ impl QuotaService {
                     began,
                     observation.received,
                     poll,
+                    account.provider == SubscriptionProvider::Antigravity,
                 );
                 if poll {
                     account.quota.last_poll_began_at = Some(began);
@@ -373,6 +374,7 @@ fn merge_windows(
     began: OffsetDateTime,
     observed: OffsetDateTime,
     complete: bool,
+    whole_readings: bool,
 ) -> (Vec<QuotaWindow>, bool) {
     // Recover legacy snapshots and cache-only readings saved after the account.
     let seed = match quota
@@ -424,12 +426,9 @@ fn merge_windows(
             if newer_than(&last.observed_at, began) {
                 continue;
             }
-            // A reading without a deadline keeps the one still ahead; a full
-            // window or a passed deadline means that cycle is over.
-            if window.reset_at.is_none()
-                && window.remaining_percent != Some(100.0)
-                && reset(&last.window).is_some_and(|at| at > observed)
-            {
+            // A partial reading keeps the last deadline. Antigravity's summary
+            // is whole: a bucket without a reset has no running cycle.
+            if window.reset_at.is_none() && !whole_readings {
                 window.reset_at.clone_from(&last.window.reset_at);
             }
             let same_cycle = reset(&window) == reset(&last.window);

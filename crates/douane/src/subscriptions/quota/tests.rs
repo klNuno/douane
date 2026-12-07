@@ -3020,3 +3020,50 @@ async fn antigravity_summary_gates_its_model_groups_and_drops_rolling_resets() {
     assert!(!account.serves("gpt-6-2"));
     upstream.abort();
 }
+
+#[tokio::test]
+async fn partial_readings_keep_the_last_deadline_outside_antigravity() {
+    use time::{Duration, OffsetDateTime};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+    let account = store
+        .import(
+            json!({"type":"codex","access_token":"fixture","account_id":"partial"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let service = QuotaService::new(reqwest::Client::new(), store.clone());
+    let first = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - Duration::seconds(30);
+    let deadline = timestamp(first + Duration::hours(3));
+    let mut resets = Vec::new();
+    for (step, (remaining, reset)) in [(80.0, Some(deadline.clone())), (100.0, None), (0.0, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let received = first + Duration::seconds(step as i64);
+        let observation = Observation {
+            received,
+            windows: vec![QuotaWindow {
+                id: "five-hour".into(),
+                label: "5h".into(),
+                remaining_percent: Some(remaining),
+                reset_at: reset,
+                used: None,
+                limit: None,
+            }],
+            plan: None,
+            subscription: None,
+            credits: vec![],
+            organization_id: None,
+        };
+        let credential = store.get(&account.id).await.unwrap();
+        let snapshot = service
+            .complete_refresh(&account.id, &credential, Ok(observation), Trigger::Manual)
+            .await
+            .unwrap();
+        resets.push(snapshot.windows[0].reset_at.clone());
+    }
+    assert_eq!(resets, vec![Some(deadline); 3]);
+}
