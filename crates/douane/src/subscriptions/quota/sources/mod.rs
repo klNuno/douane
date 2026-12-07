@@ -130,9 +130,22 @@ impl QuotaService {
                         .ok_or(SubscriptionError::InvalidImport(
                             "missing Google project ID",
                         ))?;
-                let result = send_json_received(self.client.post("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")
-                    .bearer_auth(&account.access_token).header("User-Agent", antigravity_user_agent())
-                    .json(&json!({"project":project}))).await;
+                // Google meters each host apart: read the one requests go to.
+                let base = account
+                    .base_url
+                    .as_deref()
+                    .unwrap_or(crate::relay::ANTIGRAVITY_API);
+                let result = send_json_received(
+                    self.client
+                        .post(crate::relay::endpoint(
+                            base,
+                            "/v1internal:retrieveUserQuotaSummary",
+                        ))
+                        .bearer_auth(&account.access_token)
+                        .header("User-Agent", antigravity_user_agent())
+                        .json(&json!({"project":project})),
+                )
+                .await;
                 let (value, observed) = match result {
                     Ok(read) => read,
                     Err(error) => return Err(self.with_verification_link(account, error).await),
@@ -833,34 +846,48 @@ pub(super) fn parse_copilot(value: &Value, observed: time::OffsetDateTime) -> Ve
 }
 
 pub(super) fn parse_antigravity(value: &Value, observed: time::OffsetDateTime) -> Vec<QuotaWindow> {
+    let groups = value.get("groups").and_then(Value::as_array);
+    let grouped = groups.is_some_and(|groups| {
+        groups
+            .iter()
+            .any(|group| group.get("buckets").and_then(Value::as_array).is_some())
+    });
+    let ungrouped = [json!({"buckets": value.get("buckets").cloned().unwrap_or_default()})];
+    let groups = if grouped {
+        groups.map(Vec::as_slice).unwrap_or_default()
+    } else {
+        &ungrouped[..]
+    };
     let mut windows = Vec::new();
-    if let Some(groups) = value.get("groups").and_then(Value::as_array) {
-        for (index, group) in groups.iter().enumerate() {
-            let label = text(group, &["displayName", "display_name"])
-                .unwrap_or_else(|| format!("Group {}", index + 1));
-            if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
-                for (bucket_index, bucket) in buckets.iter().enumerate() {
-                    let fraction =
-                        number(field(bucket, &["remainingFraction", "remaining_fraction"]));
-                    windows.push(QuotaWindow {
-                        id: text(bucket, &["bucketId", "bucket_id"])
-                            .unwrap_or_else(|| format!("group-{index}-bucket-{bucket_index}")),
-                        label: format!(
-                            "{label} {}",
-                            text(bucket, &["displayName", "display_name", "window"])
-                                .unwrap_or_default()
-                        ),
-                        remaining_percent: fraction.map(|v| (v * 100.0).clamp(0.0, 100.0)),
-                        reset_at: reset(
-                            field(bucket, &["resetTime", "reset_time"]),
-                            None,
-                            observed,
-                        ),
-                        used: None,
-                        limit: None,
-                    });
-                }
+    for (index, group) in groups.iter().enumerate() {
+        let label = text(group, &["displayName", "display_name"])
+            .unwrap_or_else(|| format!("Group {}", index + 1));
+        let buckets = group.get("buckets").and_then(Value::as_array);
+        for (bucket_index, bucket) in buckets.into_iter().flatten().enumerate() {
+            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+                continue;
             }
+            let fraction = number(field(bucket, &["remainingFraction", "remaining_fraction"]));
+            // A bucket nobody used has no description and reports a rolling
+            // reset one full window ahead: no deadline exists yet.
+            let untouched =
+                fraction.is_some_and(|f| f >= 1.0) && text(bucket, &["description"]).is_none();
+            windows.push(QuotaWindow {
+                id: text(bucket, &["bucketId", "bucket_id"])
+                    .unwrap_or_else(|| format!("group-{index}-bucket-{bucket_index}")),
+                label: format!(
+                    "{label} {}",
+                    text(bucket, &["displayName", "display_name", "window"]).unwrap_or_default()
+                ),
+                remaining_percent: fraction.map(|v| (v * 100.0).clamp(0.0, 100.0)),
+                reset_at: if untouched {
+                    None
+                } else {
+                    reset(field(bucket, &["resetTime", "reset_time"]), None, observed)
+                },
+                used: None,
+                limit: None,
+            });
         }
     }
     windows

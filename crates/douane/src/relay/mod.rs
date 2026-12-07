@@ -67,10 +67,12 @@ pub use attempt::forward;
 use attempt::*;
 pub(crate) use ledger::CallGuard;
 use request::*;
+pub use request::{
+    ANTIGRAVITY_API, COPILOT_API, COPILOT_API_VERSION, COPILOT_USER_AGENT, endpoint,
+};
 pub(crate) use request::{
     CLAUDE_USER_AGENT, CODEX_USER_AGENT, GEMINI_USER_AGENT, choose, upstream, upstream_headers,
     uses_codex_catalog,
 };
-pub use request::{COPILOT_API, COPILOT_API_VERSION, COPILOT_USER_AGENT, endpoint};
 pub(crate) use sse::read_bounded;
 use sse::*;

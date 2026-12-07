@@ -60,7 +60,7 @@ impl AppState {
         let base = account
             .base_url
             .as_deref()
-            .unwrap_or("https://daily-cloudcode-pa.googleapis.com");
+            .unwrap_or(crate::relay::ANTIGRAVITY_API);
         let response = self
             .client
             .post(crate::relay::endpoint(

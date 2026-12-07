@@ -7,6 +7,8 @@ pub const COPILOT_API_VERSION: &str = "2026-06-01";
 pub(crate) const CODEX_USER_AGENT: &str = "codex_cli_rs/0.166.0";
 pub(crate) const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.312 (external, cli)";
 pub(crate) const GEMINI_USER_AGENT: &str = "GeminiCLI/0.66.0";
+/// The Cloud Code host Antigravity itself calls; Google meters it apart.
+pub const ANTIGRAVITY_API: &str = "https://daily-cloudcode-pa.googleapis.com";
 
 /// The wire format a custom endpoint was configured with.
 pub(super) fn configured_dialect(value: &str) -> Option<Dialect> {
@@ -270,7 +272,7 @@ pub(crate) fn upstream(
             "/v1internal:generateContent",
         ),
         Antigravity => (
-            "https://daily-cloudcode-pa.googleapis.com",
+            ANTIGRAVITY_API,
             Dialect::Gemini,
             "/v1internal:generateContent",
         ),

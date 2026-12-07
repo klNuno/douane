@@ -424,7 +424,12 @@ fn merge_windows(
             if newer_than(&last.observed_at, began) {
                 continue;
             }
-            if window.reset_at.is_none() {
+            // A reading without a deadline keeps the one still ahead; a full
+            // window or a passed deadline means that cycle is over.
+            if window.reset_at.is_none()
+                && window.remaining_percent != Some(100.0)
+                && reset(&last.window).is_some_and(|at| at > observed)
+            {
                 window.reset_at.clone_from(&last.window.reset_at);
             }
             let same_cycle = reset(&window) == reset(&last.window);
