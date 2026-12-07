@@ -2906,3 +2906,164 @@ async fn google_verification_without_a_link_asks_load_code_assist_for_it() {
     assert!(matches!(other, SubscriptionError::Upstream(500)));
     upstream.abort();
 }
+
+#[tokio::test]
+async fn antigravity_summary_gates_its_model_groups_and_drops_rolling_resets() {
+    use axum::{Json, Router, extract::State, routing::post};
+    use std::sync::Mutex;
+    use time::{Duration, OffsetDateTime};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+    let summary = store
+        .import(
+            json!({"type":"antigravity","access_token":"fixture","project_id":"fixture-project","base_url":base}),
+            None,
+        )
+        .await
+        .unwrap();
+    let service = QuotaService::new(reqwest::Client::new(), store.clone());
+    let at = |offset: Duration| timestamp(OffsetDateTime::now_utc() + offset);
+    let used = "You have used some of your 5-hour limit.";
+    // The reply shape of 2026-12-07: one group per metered model family,
+    // a description only on a bucket that has been used, and a rolling
+    // full-window reset (or none) on an untouched one.
+    let summary_reply = |gemini_5h: Value, three_p_5h: Value| {
+        json!({"groups":[
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-weekly","displayName":"Weekly Limit Remaining","window":"weekly",
+                 "resetTime":at(Duration::days(3)),"description":"You have used some of your weekly limit.","remainingFraction":0.6},
+                gemini_5h,
+                {"bucketId":"gemini-argon-weekly","displayName":"Weekly Limit Remaining","window":"weekly",
+                 "disabled":true,"remainingFraction":0}
+            ]},
+            {"displayName":"Claude and GPT models","buckets":[
+                {"bucketId":"3p-weekly","displayName":"Weekly Limit Remaining","window":"weekly",
+                 "resetTime":at(Duration::days(7)),"remainingFraction":1},
+                three_p_5h
+            ]}
+        ]})
+    };
+    let gemini_spent = at(Duration::hours(2));
+    let reply = Arc::new(Mutex::new(summary_reply(
+        json!({"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h",
+               "resetTime":gemini_spent,"description":used,"remainingFraction":0}),
+        json!({"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","window":"5h",
+               "resetTime":at(-Duration::days(3)),"description":used,"remainingFraction":0.4}),
+    )));
+    let upstream = tokio::spawn({
+        let reply = reply.clone();
+        async move {
+            let router = Router::new()
+                .route(
+                    "/v1internal:retrieveUserQuotaSummary",
+                    post(
+                        |State(reply): State<Arc<Mutex<Value>>>, Json(body): Json<Value>| async move {
+                            assert_eq!(body["project"], "fixture-project");
+                            Json(reply.lock().unwrap().clone())
+                        },
+                    ),
+                )
+                .with_state(reply);
+            axum::serve(listener, router).await.unwrap();
+        }
+    });
+
+    // The read goes to the host the account's requests are relayed to.
+    let snapshot = service.refresh(&summary.id).await.unwrap();
+    let window =
+        |snapshot: &QuotaSnapshot, id: &str| snapshot.windows.iter().find(|w| w.id == id).cloned();
+    assert!(window(&snapshot, "gemini-argon-weekly").is_none());
+    assert_eq!(
+        window(&snapshot, "3p-weekly").unwrap().reset_at,
+        None,
+        "an untouched bucket reports a rolling reset, not a deadline"
+    );
+    assert_eq!(
+        window(&snapshot, "gemini-5h").unwrap().reset_at.as_deref(),
+        Some(gemini_spent.as_str())
+    );
+    // An empty Gemini window holds back Gemini models only.
+    let account = store.get(&summary.id).await.unwrap();
+    assert!(!account.serves("gemini-4-neon-high"));
+    assert!(account.serves("claude-opus-5-5-high"));
+
+    // The next reply leaves both 5-hour windows untouched: the Gemini models
+    // come back, and the Claude window keeps no reset from an old cycle.
+    *reply.lock().unwrap() = summary_reply(
+        json!({"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h",
+               "resetTime":at(Duration::hours(5)),"remainingFraction":1}),
+        json!({"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","window":"5h","remainingFraction":1}),
+    );
+    let snapshot = service.refresh(&summary.id).await.unwrap();
+    assert_eq!(window(&snapshot, "gemini-5h").unwrap().reset_at, None);
+    assert_eq!(window(&snapshot, "3p-5h").unwrap().reset_at, None);
+    assert_eq!(
+        window(&snapshot, "3p-5h").unwrap().remaining_percent,
+        Some(100.0)
+    );
+    let account = store.get(&summary.id).await.unwrap();
+    assert!(account.serves("gemini-4-neon-high"));
+
+    // An empty Claude and GPT window holds back those models only.
+    *reply.lock().unwrap() = summary_reply(
+        json!({"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h","remainingFraction":1}),
+        json!({"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","window":"5h",
+               "resetTime":at(Duration::hours(4)),"description":used,"remainingFraction":0}),
+    );
+    service.refresh(&summary.id).await.unwrap();
+    let account = store.get(&summary.id).await.unwrap();
+    assert!(account.serves("gemini-4-neon-high"));
+    assert!(!account.serves("claude-opus-5-5-high"));
+    assert!(!account.serves("gpt-6-2"));
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn partial_readings_keep_the_last_deadline_outside_antigravity() {
+    use time::{Duration, OffsetDateTime};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+    let account = store
+        .import(
+            json!({"type":"codex","access_token":"fixture","account_id":"partial"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let service = QuotaService::new(reqwest::Client::new(), store.clone());
+    let first = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - Duration::seconds(30);
+    let deadline = timestamp(first + Duration::hours(3));
+    let mut resets = Vec::new();
+    for (step, (remaining, reset)) in [(80.0, Some(deadline.clone())), (100.0, None), (0.0, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let received = first + Duration::seconds(step as i64);
+        let observation = Observation {
+            received,
+            windows: vec![QuotaWindow {
+                id: "five-hour".into(),
+                label: "5h".into(),
+                remaining_percent: Some(remaining),
+                reset_at: reset,
+                used: None,
+                limit: None,
+            }],
+            plan: None,
+            subscription: None,
+            credits: vec![],
+            organization_id: None,
+        };
+        let credential = store.get(&account.id).await.unwrap();
+        let snapshot = service
+            .complete_refresh(&account.id, &credential, Ok(observation), Trigger::Manual)
+            .await
+            .unwrap();
+        resets.push(snapshot.windows[0].reset_at.clone());
+    }
+    assert_eq!(resets, vec![Some(deadline); 3]);
+}

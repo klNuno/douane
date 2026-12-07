@@ -18,6 +18,10 @@ impl QuotaScope {
         match self {
             Self::Global => true,
             Self::Model(id) => id == model,
+            // Antigravity meters its Gemini models apart from the Claude and
+            // GPT models it hosts, which Google calls third-party (`3p`).
+            Self::Family(family) if family == "gemini" => model.starts_with("gemini-"),
+            Self::Family(family) if family == "3p" => !model.starts_with("gemini-"),
             Self::Family(family) => model
                 .strip_prefix("claude-")
                 .is_some_and(|id| id.split('-').next() == Some(family.as_str())),
@@ -263,6 +267,11 @@ pub(crate) fn window_scope(id: &str) -> Option<QuotaScope> {
         .and_then(|rest| rest.rsplit_once(':'))
     {
         return Some(QuotaScope::Model(model.into()));
+    }
+    // Antigravity's summary buckets: `gemini-5h`, `gemini-weekly`, `3p-5h`,
+    // `3p-weekly`. Other buckets name a narrower meter nobody maps yet.
+    if let Some((group @ ("gemini" | "3p"), "5h" | "weekly")) = id.rsplit_once('-') {
+        return Some(QuotaScope::Family(group.into()));
     }
     match id.strip_prefix("seven-day-")? {
         family @ ("fable" | "opus" | "sonnet") => Some(QuotaScope::Family(family.into())),
