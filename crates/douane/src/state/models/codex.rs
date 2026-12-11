@@ -3,6 +3,8 @@ use super::{
     Value, catalog, json,
 };
 
+use std::sync::Arc;
+
 use crate::clients::Client;
 
 /// A stable Codex release, `major.minor.patch`.
@@ -44,10 +46,17 @@ impl AppState {
     /// Records the version a Codex client sent with its catalog request. When
     /// it is newer than the one listings are read as, every Codex pool is read
     /// again before the answer, so a model its release brought shows at once.
-    pub async fn observe_codex_client(&self, version: Option<&str>) {
+    pub async fn observe_codex_client(self: &Arc<Self>, version: Option<&str>) {
         let Some(version) = version.and_then(CodexVersion::parse) else {
             return;
         };
+        // The raise runs apart from the request: a client that hangs up
+        // mid-read must not leave a raised version over the old rows.
+        let state = Arc::clone(self);
+        let _ = tokio::spawn(async move { state.raise_codex_version(version).await }).await;
+    }
+
+    async fn raise_codex_version(&self, version: CodexVersion) {
         // Held until the reread is published, so a second client with the
         // same version waits for the new rows instead of the old ones.
         let _raise = self.codex_version_raise.lock().await;

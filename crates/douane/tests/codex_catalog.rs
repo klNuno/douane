@@ -569,18 +569,23 @@ async fn a_newer_codex_client_reads_the_models_its_release_brought() {
         assert_eq!(slugs(version).await, ["gpt-6.2-astra"], "{version}");
         assert_eq!(f.state.codex_client_version(), "0.177.1");
     }
-    // The first newer clients read the new model in their own answers, the
-    // second one too while the first one's reread is still running.
+    // The first newer clients read the new model in their own answers: the
+    // second one waits for the first one's reread, which goes on even when
+    // the first one hangs up meanwhile.
     let (started, began) = oneshot::channel();
     let (release, released) = oneshot::channel();
     *f.read_gate.lock().unwrap() = Some((started, released));
     let first = tokio::spawn(slugs("0.178.0"));
+    let third = tokio::spawn(slugs("0.178.0"));
     began.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    first.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let second = tokio::spawn(slugs("0.178.0"));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(!second.is_finished());
+    assert!(!second.is_finished() && !third.is_finished());
     release.send(()).unwrap();
-    for answer in [first, second] {
+    for answer in [second, third] {
         assert_eq!(answer.await.unwrap(), ["gpt-6.2-astra", "gpt-6.3-astra"]);
     }
     assert_eq!(f.state.codex_client_version(), "0.178.0");
