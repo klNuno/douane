@@ -52,9 +52,9 @@ impl Fixture {
                     )>,
                      Query(query): Query<HashMap<String, String>>,
                      headers: HeaderMap| async move {
-                        assert_eq!(query["client_version"], "0.170.0");
+                        let version = &query["client_version"];
                         assert_eq!(headers["originator"], "codex_cli_rs");
-                        assert_eq!(headers["user-agent"], "codex_cli_rs/0.170.0");
+                        assert_eq!(headers["user-agent"], format!("codex_cli_rs/{version}"));
                         let id = headers["chatgpt-account-id"].to_str().unwrap();
                         assert_eq!(headers["authorization"], format!("Bearer fixture-{id}"));
                         let gate = gate.lock().unwrap().take();
@@ -62,7 +62,17 @@ impl Fixture {
                             started.send(()).unwrap();
                             release.await.unwrap();
                         }
-                        Json(replies.lock().unwrap()[id].clone())
+                        let mut reply = replies.lock().unwrap()[id].clone();
+                        // Like OpenAI, list a model only to clients at least
+                        // as new as the release that brought it.
+                        if let Some(rows) = reply["models"].as_array_mut() {
+                            rows.retain(|row| {
+                                row["min_client_version"]
+                                    .as_str()
+                                    .is_none_or(|min| release(version) >= release(min))
+                            });
+                        }
+                        Json(reply)
                     },
                 ),
             )
@@ -110,6 +120,13 @@ impl Fixture {
             .map(|m| m.id.clone())
             .collect()
     }
+}
+
+fn release(version: &str) -> Vec<u64> {
+    version
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect()
 }
 
 fn listing(id: &str, context: u64) -> Value {
@@ -494,4 +511,84 @@ async fn native_refresh_keeps_model_disables_and_account_allowlists() {
     // The imported account is the same identity; its explicit list is retained.
     f.state.refresh_models().await;
     assert!(!f.ids().await.contains(&"codex/gpt-6.1-terra".into()));
+}
+
+#[tokio::test]
+async fn a_newer_codex_client_reads_the_models_its_release_brought() {
+    let f = Fixture::new(vec![json!({"models":[
+        {"slug":"gpt-6.2-astra"},
+        {"slug":"gpt-6.3-astra","min_client_version":"0.178.0"},
+    ]})])
+    .await;
+    f.state.refresh_models().await;
+    assert_eq!(f.ids().await, ["codex/gpt-6.2-astra"]);
+    assert_eq!(f.state.codex_client_version(), "0.177.1");
+    let key = f
+        .state
+        .clients
+        .create(douane::clients::ClientPatch {
+            name: Some("Codex".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .1;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/codex/models", listener.local_addr().unwrap());
+    let mut f = f;
+    let router = douane::router(f.state.clone());
+    f.tasks.push(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    }));
+    let http = reqwest::Client::new();
+    let slugs = move |version: &'static str| {
+        let request = http
+            .get(&url)
+            .query(&[("client_version", version)])
+            .bearer_auth(&key);
+        async move {
+            let catalog: Value = request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["visibility"] != "hide")
+                .map(|row| row["slug"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    // A prerelease, an older release or garbage leaves the listing as it is.
+    for version in ["0.178.0-alpha.1", "0.176.9", "latest", "0.178"] {
+        assert_eq!(slugs(version).await, ["gpt-6.2-astra"], "{version}");
+        assert_eq!(f.state.codex_client_version(), "0.177.1");
+    }
+    // The first newer clients read the new model in their own answers, the
+    // second one too while the first one's reread is still running.
+    let (started, began) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *f.read_gate.lock().unwrap() = Some((started, released));
+    let first = tokio::spawn(slugs("0.178.0"));
+    began.await.unwrap();
+    let second = tokio::spawn(slugs("0.178.0"));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!second.is_finished());
+    release.send(()).unwrap();
+    for answer in [first, second] {
+        assert_eq!(answer.await.unwrap(), ["gpt-6.2-astra", "gpt-6.3-astra"]);
+    }
+    assert_eq!(f.state.codex_client_version(), "0.178.0");
+    // An older client afterwards does not take the listing back.
+    assert_eq!(slugs("0.177.1").await, ["gpt-6.2-astra", "gpt-6.3-astra"]);
+    f.state.refresh_models().await;
+    assert_eq!(
+        f.ids().await,
+        ["codex/gpt-6.2-astra", "codex/gpt-6.3-astra"]
+    );
 }

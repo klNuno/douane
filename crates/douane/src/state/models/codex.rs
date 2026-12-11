@@ -5,11 +5,77 @@ use super::{
 
 use crate::clients::Client;
 
+/// A stable Codex release, `major.minor.patch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CodexVersion(u64, u64, u64);
+
+impl CodexVersion {
+    /// The release the listing is read as until a newer client asks.
+    pub const FLOOR: Self = Self(0, 177, 1);
+
+    /// Only a stable release counts: a prerelease or anything else a client
+    /// sends leaves the version unchanged.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split('.').map(|part| {
+            (!part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse().ok())
+                .flatten()
+        });
+        let version = Self(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    }
+}
+
+impl std::fmt::Display for CodexVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
 impl AppState {
+    /// The Codex version native listings are read as.
+    pub fn codex_client_version(&self) -> String {
+        self.codex_client_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_string()
+    }
+
+    /// Records the version a Codex client sent with its catalog request. When
+    /// it is newer than the one listings are read as, every Codex pool is read
+    /// again before the answer, so a model its release brought shows at once.
+    pub async fn observe_codex_client(&self, version: Option<&str>) {
+        let Some(version) = version.and_then(CodexVersion::parse) else {
+            return;
+        };
+        // Held until the reread is published, so a second client with the
+        // same version waits for the new rows instead of the old ones.
+        let _raise = self.codex_version_raise.lock().await;
+        {
+            let mut current = self
+                .codex_client_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if version <= *current {
+                return;
+            }
+            *current = version;
+        }
+        let pool = SubscriptionProvider::Codex.as_str();
+        if !self
+            .accounts
+            .enabled_subscriptions(SubscriptionProvider::Codex)
+            .await
+            .is_empty()
+        {
+            self.refresh_models_in(Some(pool)).await;
+        }
+    }
+
     /// Codex's native list carries newly released models and their current
     /// context/reasoning metadata, independently of the bundled fallback.
     pub(super) async fn codex_models(&self, stored: &AccountCredential) -> Option<Vec<Model>> {
-        const VERSION: &str = "0.170.0";
+        let version = self.codex_client_version();
         let account = self.oauth.credential(&stored.id).await.ok()?;
         let base = account
             .base_url
@@ -18,10 +84,10 @@ impl AppState {
         let mut request = self
             .client
             .get(crate::relay::endpoint(base, "/models"))
-            .query(&[("client_version", VERSION)])
+            .query(&[("client_version", version.as_str())])
             .bearer_auth(&account.access_token)
             .header("originator", "codex_cli_rs")
-            .header("user-agent", format!("codex_cli_rs/{VERSION}"))
+            .header("user-agent", format!("codex_cli_rs/{version}"))
             .timeout(std::time::Duration::from_secs(15));
         if let Some(id) = &account.account_id {
             request = request.header("chatgpt-account-id", id);

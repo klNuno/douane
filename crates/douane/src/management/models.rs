@@ -109,20 +109,30 @@ pub async fn public_models(
         Err(refusal) => error(StatusCode::UNAUTHORIZED, refusal.message()),
     }
 }
+#[derive(Default, Deserialize)]
+pub struct CodexModels {
+    /// The asking Codex release; a newer one rereads the native listing.
+    pub client_version: Option<String>,
+}
 /// Codex needs its native model rows to negotiate service tiers.
 pub async fn codex_models(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
+    Query(query): Query<CodexModels>,
 ) -> Response {
-    match state.clients.authenticate(&headers) {
-        Ok(client) => match state.codex_catalog(&client).await {
-            Some(models) => Json(json!({"models": models})).into_response(),
-            None => error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Codex model catalog is temporarily unavailable",
-            ),
-        },
-        Err(refusal) => error(StatusCode::UNAUTHORIZED, refusal.message()),
+    let client = match state.clients.authenticate(&headers) {
+        Ok(client) => client,
+        Err(refusal) => return error(StatusCode::UNAUTHORIZED, refusal.message()),
+    };
+    state
+        .observe_codex_client(query.client_version.as_deref())
+        .await;
+    match state.codex_catalog(&client).await {
+        Some(models) => Json(json!({"models": models})).into_response(),
+        None => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Codex model catalog is temporarily unavailable",
+        ),
     }
 }
 /// The native Muse CLI needs provider metadata and bare ids from Meta only.
