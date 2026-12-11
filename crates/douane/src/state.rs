@@ -65,6 +65,12 @@ pub struct AppState {
     /// account and model, read once and kept across refreshes. Empty when it
     /// answered without a list.
     reasoning_levels: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// The Codex version the native model listing is read as: OpenAI lists a
+    /// new model only to clients at least as new as the release that brought
+    /// it, so this follows the newest client that asked for the catalog.
+    pub(crate) codex_client_version: Mutex<models::CodexVersion>,
+    /// One raise of that version at a time, held until its reread is done.
+    codex_version_raise: tokio::sync::Mutex<()>,
 }
 
 /// The refusal of an Antigravity model outside the Gemini API route.
@@ -125,6 +131,8 @@ impl AppState {
             refused: Mutex::new(BTreeMap::new()),
             listed: Mutex::new(BTreeMap::new()),
             reasoning_levels: Mutex::new(BTreeMap::new()),
+            codex_client_version: Mutex::new(models::CodexVersion::FLOOR),
+            codex_version_raise: tokio::sync::Mutex::new(()),
         }))
     }
 

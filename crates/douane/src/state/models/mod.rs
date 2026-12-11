@@ -10,7 +10,7 @@ mod compatible;
 mod copilot;
 #[cfg(test)]
 pub(super) use antigravity::antigravity_catalog;
-pub(crate) use codex::{CodexEntry, tier_id};
+pub(crate) use codex::{CodexEntry, CodexVersion, tier_id};
 
 pub(super) enum AccountListing {
     Ids(BTreeSet<String>),
