@@ -4,10 +4,10 @@
 	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
 	import { management } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
-	let { busy, restore }: { busy: string; restore: (bundle: unknown, settings: boolean) => Promise<boolean> } = $props();
+	let { busy, restore, clients }: { clients: string[]; busy: string; restore: (bundle: unknown, settings: boolean) => Promise<boolean> } = $props();
 	let exporting = $state(false);
 	let failure = $state('');
-	let pending = $state<{ name: string; bundle: unknown; count: number } | null>(null);
+	let pending = $state<{ name: string; bundle: unknown; count: number; clients: number; matches: number } | null>(null);
 	let withSettings = $state(false);
 	let picker = $state<HTMLInputElement>();
 
@@ -30,10 +30,12 @@
 		if (picker) picker.value = '';
 		if (!file) return;
 		if (file.size > 32 * 1024 * 1024) { failure = t('backup.tooLarge', { name: file.name }); return; }
-		let bundle: { format?: unknown; accounts?: unknown };
+		let bundle: { format?: unknown; accounts?: unknown; clients?: unknown };
 		try { bundle = JSON.parse(await file.text()); } catch { failure = t('notice.invalidJson', { name: file.name }); return; }
 		if (bundle?.format !== 'douane-export' || !Array.isArray(bundle.accounts)) { failure = t('backup.notExport', { name: file.name }); return; }
-		pending = { name: file.name, bundle, count: bundle.accounts.length };
+		const incoming = Array.isArray(bundle.clients) ? bundle.clients : [];
+		const matches = incoming.filter(c => clients.includes(c?.id)).length;
+		pending = { name: file.name, bundle, count: bundle.accounts.length, clients: incoming.length, matches };
 	}
 
 	async function confirm() {
@@ -55,6 +57,10 @@
 		{#if pending}
 			<div class="restore-confirmation" role="group" aria-label={t('backup.restore')}>
 				<p>{t(pending.count === 1 ? 'backup.confirm.one' : 'backup.confirm.other', { count: pending.count, name: pending.name })}</p>
+
+				{#if pending.clients}
+					<p class="backup-warning"><TriangleAlert size={18}/><span>{t('backup.clients', { count: pending.clients })} {t('backup.replaced', { count: pending.matches })}</span></p>
+				{/if}
 				<label class="settings-choice"><input type="checkbox" bind:checked={withSettings}/><span>{t('backup.withSettings')}</span></label>
 				<div class="confirmation-actions">
 					<button class="button primary" type="button" disabled={!!busy} onclick={confirm}>{busy === 'restore' ? t('backup.restoring') : t('backup.confirmButton')}</button>

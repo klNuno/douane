@@ -167,3 +167,12 @@ async fn codex_input_total_already_includes_cache_reads_and_is_not_added_again()
         (900, 40, 800)
     );
 }
+
+#[tokio::test]
+async fn codex_probe_preserves_the_first_idle_timeout() {
+    use futures_util::FutureExt;
+    let pending = sse_body(futures_util::stream::pending(), Duration::ZERO);
+    let (mut body, refusal) = initial_codex_refusal(pending).await;
+    assert!(refusal.is_none());
+    assert!(matches!(body.next().now_or_never(), Some(Some(Err(_)))));
+}

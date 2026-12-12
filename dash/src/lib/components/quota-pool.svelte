@@ -84,8 +84,8 @@
 <section class="pool" style:--accent={accent} aria-label={t('pool.chart', { provider: providerName(provider) })}>
 	<div class="summary">
 		<div class="total">
-			<strong class="tabular">{percent(shown.current)}</strong>
-			<span class="of">{t('pool.of', { capacity: percent(cap) })}</span>
+			<strong class="tabular">{cap ? percent(100 * shown.current / cap) : '-'}</strong>
+			<span class="of">{percent(shown.current)} {t('pool.of', { capacity: percent(cap) })}</span>
 			{#each notes as note (note.label)}<span class="note">{t('pool.weight', { plan: note.label, weight: weight(note.weight) })}</span>{/each}
 		</div>
 		<dl class="stats">

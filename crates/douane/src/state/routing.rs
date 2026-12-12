@@ -204,7 +204,7 @@ impl AppState {
         pool: &str,
         session: Option<&str>,
         settings: &crate::settings::Settings,
-        mut eligible: Vec<(AccountCredential, Candidate)>,
+        eligible: Vec<(AccountCredential, Candidate)>,
         now: i64,
         advance_rotation: bool,
     ) -> Vec<(AccountCredential, Candidate)> {
@@ -224,24 +224,25 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(pool, key)
         });
-        if let Some(index) = pinned.and_then(|id| {
-            candidates.iter().position(|c| {
-                c.id == id
-                    && (!c.credits_only || candidates.iter().all(|c| c.credits_only))
-                    && Scheduler::pin_holds(strategy, &candidates, &id, now)
-            })
-        }) {
-            eligible.swap(0, index);
-            return eligible;
+        let pinned = pinned.filter(|id| {
+            candidates.iter().any(|c| {
+                &c.id == id && (!c.credits_only || candidates.iter().all(|c| c.credits_only))
+            }) && Scheduler::pin_holds(strategy, &candidates, id, now)
+        });
+        let mut sorted = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .order_with_rotation(
+                pool,
+                strategy,
+                &candidates,
+                now,
+                advance_rotation && pinned.is_none(),
+            );
+        if let Some(index) = pinned.and_then(|id| sorted.iter().position(|c| *c == id)) {
+            sorted[..=index].rotate_right(1);
         }
-        let sorted = if advance_rotation {
-            self.scheduler
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .order(pool, strategy, &candidates, now)
-        } else {
-            Scheduler::default().order(pool, Strategy::FillFirst, &candidates, now)
-        };
         let mut by_id: std::collections::HashMap<_, _> = eligible
             .into_iter()
             .map(|(account, candidate)| (account.id.clone(), (account, candidate)))
@@ -365,7 +366,7 @@ impl AppState {
 
 const SHARE_UNTIL: &str = " is used up until ";
 
-/// The reset a share refusal names, so its response can say when to retry.
+/// The first opening a share refusal names, so its response can say when to retry.
 pub(crate) fn share_refusal_reset(message: &str) -> Option<time::OffsetDateTime> {
     let rest = message.strip_prefix(crate::clients::SHARE_USED_UP)?;
     let (_, until) = rest.split_once(SHARE_UNTIL)?;

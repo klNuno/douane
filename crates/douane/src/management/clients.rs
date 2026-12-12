@@ -37,6 +37,19 @@ pub async fn client_stats(
     Json(json!({"since": since, "totals": stats.totals, "hours": stats.hours}))
 }
 
+/// Some dashboard origins publish only /admin. Check the client key against
+/// the same catalog as /v1/models, without reusing the management bearer.
+pub async fn client_models(
+    state: State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let mut client = axum::http::HeaderMap::new();
+    if let Some(key) = headers.get("x-api-key") {
+        client.insert("x-api-key", key.clone());
+    }
+    super::public_models(state, client, Query(Default::default())).await
+}
+
 pub async fn create_client(
     State(state): State<Arc<AppState>>,
     Json(patch): Json<crate::clients::ClientPatch>,

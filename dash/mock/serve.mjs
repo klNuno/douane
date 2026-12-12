@@ -181,12 +181,14 @@ const fakeKey = () => `dk_${Array.from({ length: 48 }, () => '0123456789abcdef'[
 function invalidShare(candidate) {
 	return [candidate.shares, candidate.account_shares].some(shares => Object.values(shares).some(value => typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 100));
 }
+const demoKeys = new Map();
 function changeClient(method, id, body) {
 	if (method === 'POST') {
 		const key = fakeKey();
 		const created = client(`cl-${Date.now()}`, body.name ?? 'Client', key.slice(-4), body.access ?? { all: true }, body.shares ?? {}, body.account_shares ?? {});
 		if (invalidShare(created)) return [400, { error: { message: 'a share must be above 0 and at most 100' } }];
 		clients.push(created);
+		demoKeys.set(created.id, key);
 		return [201, { client: created, key }];
 	}
 	const index = clients.findIndex((c) => c.id === id);
@@ -195,7 +197,7 @@ function changeClient(method, id, body) {
 	const next = { ...clients[index], ...(body.name ? { name: body.name } : {}), ...(body.access ? { access: body.access } : {}), ...(body.shares ? { shares: body.shares } : {}), ...(body.account_shares ? { account_shares: body.account_shares } : {}) };
 	if (invalidShare(next)) return [400, { error: { message: 'a share must be above 0 and at most 100' } }];
 	let key = null;
-	if (body.rotate_key) { key = fakeKey(); next.key_hint = `dk_\u2026${key.slice(-4)}`; }
+	if (body.rotate_key) { key = fakeKey(); demoKeys.set(id, key); next.key_hint = `dk_\u2026${key.slice(-4)}`; }
 	clients[index] = next;
 	return [200, { client: next, key }];
 }
@@ -210,6 +212,13 @@ const calls = Array.from({ length: 60 }, (_, i) => {
 		client_id: provider === 'codex' ? 'cl-laptop' : provider === 'claude' ? ['cl-desktop', 'cl-family', 'cl-laptop'][i % 3] : i % 4 === 3 ? null : 'cl-desktop'
 	};
 });
+// A failed subscription followed by a successful answer on another account.
+calls[0].request_id = 'first-attempt';
+const firstAttempt = {
+	...calls[0], id: calls[0].request_id, is_retry: true, account_id: 'acc-claude-work',
+	status: 503, error: 'service unavailable', latency_ms: 85,
+	input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0
+};
 const summary = {
 	version: '0.3.0', uptime_seconds: 86_400 * 3 + 7200, in_flight: 2, requests: 18_412, errors: 97, accounts: accounts.length,
 	enabled_accounts: accounts.length, providers: 7, input_tokens: 58_200_000, output_tokens: 13_000_000,
@@ -271,6 +280,13 @@ function api(method, path, body, query = new URLSearchParams()) {
 		case '/accounts': return { accounts };
 		case '/quotas': return { quotas };
 		case '/models': return { models };
+		case '/requests': {
+			const filtered = calls.filter(c => (!query.get('client') || c.client_id === query.get('client'))
+				&& (!query.has('errors') || c.error || c.status >= 400)
+				&& (!query.has('from') || c.started_at >= query.get('from'))
+				&& (!query.has('until') || c.started_at < query.get('until')));
+			return { calls: filtered.includes(calls[0]) ? [...filtered, firstAttempt] : filtered, next: null };
+		}
 		case '/calls': return { calls };
 		case '/settings': return settings;
 		// Sample records only: the shape of an export, with no real token.
@@ -283,6 +299,13 @@ const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 
 createServer(async (request, response) => {
 	const url = new URL(request.url ?? '/', 'http://localhost');
+	if (url.pathname === '/admin/api/clients/models') {
+		const owner = clients.find(c => demoKeys.has(c.id) && request.headers['x-api-key'] === demoKeys.get(c.id));
+		const pools = accounts.filter(a => owner?.access.accounts.includes(a.id)).map(a => a.route || a.provider);
+		const data = models.filter(m => pools.includes(m.id.split('/')[0]));
+		response.writeHead(owner ? 200 : 401, { 'content-type': 'application/json' }).end(JSON.stringify({ data }));
+		return;
+	}
 	if (url.pathname.startsWith('/admin/api/')) {
 		let input = null;
 		if (request.method !== 'GET') {

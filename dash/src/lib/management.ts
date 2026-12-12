@@ -40,8 +40,9 @@ export type Model = { id: string; provider: string; name?: string; context_lengt
 /** When a pool's catalog was last read; `stale` when its live listing failed and the previous catalog stays. */
 export type ModelListing = { refreshed_at: string; stale: boolean };
 export type ModelsReport = { models: Model[]; listings?: Record<string, ModelListing> };
-export type Call = { id: string | number; started_at: string; model: string; provider: string; account_id?: string | null; status: number; latency_ms?: number; input_tokens?: number; output_tokens?: number; cache_read_tokens?: number; cache_write_tokens?: number; error?: string | null; client_id?: string | null };
-export type Status = { version: string; uptime_seconds: number; in_flight: number; requests: number; errors: number; accounts: number; enabled_accounts: number; providers: number; input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_write_tokens?: number; client_api_base_url?: string | null; clients?: number };
+export type Call = { request_id?: string; is_retry?: boolean; id: string | number; started_at: string; model: string; provider: string; account_id?: string | null; status: number; latency_ms?: number; input_tokens?: number; output_tokens?: number; cache_read_tokens?: number; cache_write_tokens?: number; error?: string | null; client_id?: string | null };
+export type HistoryFilter = { client?: string; day?: string; errors?: boolean; before?: number };
+export type Status = { dropped_logs?: number; version: string; uptime_seconds: number; in_flight: number; requests: number; errors: number; accounts: number; enabled_accounts: number; providers: number; input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_write_tokens?: number; client_api_base_url?: string | null; clients?: number };
 /** The accounts a client key may use; `all` includes accounts connected later. */
 export type ClientAccess = { all: boolean; pools: string[]; accounts: string[] };
 export type Client = { id: string; name: string; key_hint: string; created_at: string; access: ClientAccess; shares: Record<string, number>; account_shares: Record<string, number>; borrows?: Record<string, ClientBorrow> };
@@ -78,6 +79,7 @@ export class ApiError extends Error {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
 	const response = await fetch(`/admin/api${path}`, {
+		...(init?.method ? {} : { signal: AbortSignal.timeout(12000) }),
 		...init,
 		headers: { ...(init?.body ? { 'content-type': 'application/json' } : {}), ...init?.headers }
 	});
@@ -93,6 +95,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const management = {
+	// Never send the key to a configured external base URL or follow redirects.
+	checkKey: async (key: string) => {
+		const response = await fetch('/admin/api/clients/models', {
+			headers: { 'x-api-key': key }, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10000)
+		});
+		if (!response.ok) throw new Error(t('setup.failed'));
+		return await response.json() as { data: { id: string }[] };
+	},
 	status: () => request<Status>('/summary'),
 	providers: () => request<{ providers: Provider[] }>('/providers'),
 	accounts: () => request<{ accounts: Account[] }>('/accounts'),
@@ -102,7 +112,19 @@ export const management = {
 	models: () => request<ModelsReport>('/models'),
 	refreshModels: (pool?: string) => request<ModelsReport>(`/models/refresh${pool ? `?pool=${encodeURIComponent(pool)}` : ''}`, { method: 'POST' }),
 	setModelsEnabled: (ids: string[], enabled: boolean) => request('/models', { method: 'PATCH', body: JSON.stringify({ ids, enabled }) }),
-	calls: () => request<{ calls: Call[] }>('/calls?limit=100'),
+	requests: (filter: HistoryFilter = {}) => {
+		const query = new URLSearchParams();
+		if (filter.client) query.set('client', filter.client);
+		if (filter.errors) query.set('errors', 'true');
+		if (filter.before) query.set('before', String(filter.before));
+		if (filter.day) {
+			const day = new Date(filter.day + 'T00:00:00');
+			query.set('from', day.toISOString().slice(0, 19));
+			day.setDate(day.getDate() + 1);
+			query.set('until', day.toISOString().slice(0, 19));
+		}
+		return request<{ calls: Call[]; next: number | null }>('/requests?' + query);
+	},
 	settings: () => request<Settings>('/settings'),
 	refreshQuotas: (account_id?: string) => request('/quotas/refresh', { method: 'POST', body: JSON.stringify({ account_id }) }),
 	importAccounts: (files: { name: string; content: unknown }[]) => request<ImportResult>('/accounts/import', { method: 'POST', body: JSON.stringify({ files }) }),

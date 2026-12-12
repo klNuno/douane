@@ -202,10 +202,10 @@ impl AppState {
             );
         let served = self
             .accounts
-            .eligible_in(provider, None, Some(model))
+            .enabled_subscriptions(provider)
             .await
             .iter()
-            .any(|other| self.serves(&other.id, model, other.provider));
+            .any(|other| other.offers_model(model) && self.serves(&other.id, model, provider));
         if !served {
             self.models
                 .write()

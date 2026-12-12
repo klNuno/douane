@@ -10,7 +10,7 @@
 	import { copyText } from '$lib/clipboard';
 	import { t } from '$lib/i18n.svelte';
 	import { management, importErrors, providerName, dialects, dialectLabel, type Dialect, type Provider, type OAuthSession, type OAuthStatus } from '$lib/management';
-	let { providers, close, completed, importFiles }: { providers: Provider[]; close: () => void; completed: () => void; importFiles: (files: FileList) => void } = $props();
+	let { providers, close, completed, importFiles, setup = false }: { setup?: boolean; providers: Provider[]; close: () => void; completed: (account?: string) => void; importFiles: (files: FileList) => void } = $props();
 	let dialog: HTMLDialogElement;
 	let fileInput = $state<HTMLInputElement>();
 	let session = $state.raw<OAuthSession | null>(null);
@@ -37,7 +37,7 @@
 		catch (error) { if (mounted) failure = (error as Error).message; }
 		finally { pending = false; }
 	}
-	function connected() { success = true; terminal = true; callback = ''; credential = ''; completed(); }
+	function connected(account?: string) { success = true; terminal = true; callback = ''; credential = ''; completed(account); }
 	function requiredAction(attempt: OAuthSession, result: OAuthStatus) {
 		if (!mounted || session?.id !== attempt.id) return false;
 		if (!result.verification_required && !(attempt.provider === 'antigravity' && result.error_code === 'google_project_unavailable')) return false;
@@ -52,7 +52,7 @@
 			const result = await management.oauth(attempt.id);
 			if (!mounted || session?.id !== attempt.id) return 5;
 			if (requiredAction(attempt, result)) return 5;
-			if ((result.account_id || result.account?.id) && ['complete','completed','connected','success'].includes(result.status)) connected();
+			if ((result.account_id || result.account?.id) && ['complete','completed','connected','success'].includes(result.status)) connected(result.account_id ?? result.account?.id);
 			else if (result.status === 'expired') { terminal = true; failure = t('connect.expired'); }
 			else if (result.error || result.status === 'error') { terminal = true; failure = result.error || t('connect.refused'); }
 			else status = t(result.status === 'exchanging' ? 'connect.exchanging' : attempt.user_code ? 'connect.waiting' : 'connect.stillWaiting');
@@ -71,7 +71,7 @@
 	async function finish(event: SubmitEvent) {
 		event.preventDefault(); const attempt = session; if (!attempt || pending) return;
 		pending = true; failure = '';
-		try { const result = await management.oauthCallback(attempt.id,callback.trim(),attempt.state); if (!result.account?.id) throw new Error(t('connect.unconfirmed')); if (mounted) connected(); }
+		try { const result = await management.oauthCallback(attempt.id,callback.trim(),attempt.state); if (!result.account?.id) throw new Error(t('connect.unconfirmed')); if (mounted) connected(result.account.id); }
 		catch (error) {
 			if (mounted) failure = (error as Error).message;
 			try {
@@ -87,7 +87,7 @@
 	}
 	async function saveCredential(event: SubmitEvent) {
 		event.preventDefault(); pending = true; failure = '';
-		try { const result = await management.importCredential({ type:manual,name:accountName,access_token:credential,base_url:endpoint,...(custom ? { route:route.trim().toLowerCase(),...(dialect ? { dialect } : {}) } : {}) }); if (result.errors?.length || !result.imported) throw new Error(result.errors?.length ? importErrors(result.errors) : t('connect.notAdded')); if (mounted) connected(); }
+		try { const result = await management.importCredential({ type:manual,name:accountName,access_token:credential,base_url:endpoint,...(custom ? { route:route.trim().toLowerCase(),...(dialect ? { dialect } : {}) } : {}) }); if (result.errors?.length || !result.imported) throw new Error(result.errors?.length ? importErrors(result.errors) : t('connect.notAdded')); if (mounted) connected(result.accounts?.[0]?.id); }
 		catch (error) { if (mounted) failure = (error as Error).message; }
 		finally { pending = false; }
 	}
@@ -98,7 +98,7 @@
 <dialog bind:this={dialog} oncancel={close} class="connect-dialog">
 	<div class="dialog-heading"><div><h2>{t('common.connectAccount')}</h2><p>{t('connect.subtitle')}</p></div><button class="icon-button" onclick={close} aria-label={t('common.close')}><X size={18}/></button></div>
 	{#if success}
-		<div class="connection-success"><span><Check size={24}/></span><h3>{t('connect.success')}</h3><p>{t('connect.successText')}</p><button class="button primary" onclick={close}>{t('connect.viewAccounts')}</button></div>
+		<div class="connection-success"><span><Check size={24}/></span><h3>{t('connect.success')}</h3><p>{t('connect.successText')}</p><button class="button primary" onclick={close}>{t(setup ? 'setup.continue' : 'connect.viewAccounts')}</button></div>
 	{:else if session}
 		{#if session.verification_required}
 			<div class="oauth-flow">

@@ -1,4 +1,41 @@
 use super::*;
+
+/// A selection failure has no trusted account or upstream model. Never
+/// persist a caller-supplied identifier or a provider's free-form message.
+pub(crate) fn selection_refused(
+    state: &AppState,
+    client: Option<&crate::clients::Client>,
+    message: &str,
+) {
+    let status = refusal_status(message);
+    let cause = match message {
+        "model is disabled" => "model is disabled",
+        "model is required" => "model is required",
+        "unknown provider" => "unknown provider",
+        crate::state::ANTIGRAVITY_GEMINI_ONLY => crate::state::ANTIGRAVITY_GEMINI_ONLY,
+        _ if status == StatusCode::TOO_MANY_REQUESTS => "client share exhausted",
+        _ => "no available subscription for this model",
+    };
+    local_refusal(state, client, status, cause);
+}
+
+pub(super) fn local_refusal(
+    state: &AppState,
+    client: Option<&crate::clients::Client>,
+    status: StatusCode,
+    cause: &'static str,
+) {
+    let Some(client) = client else { return };
+    state.ledger.record(Call {
+        id: format!("{:032x}", rand::random::<u128>()),
+        started_at: crate::subscriptions::now(),
+        client_id: Some(client.id.clone()),
+        status: status.as_u16(),
+        error: Some(cause.into()),
+        ..Call::default()
+    });
+}
+
 pub(crate) struct CallGuard {
     pub call: Call,
     pub complete: bool,
@@ -10,9 +47,11 @@ pub(crate) struct CallGuard {
 impl CallGuard {
     pub fn new(ledger: Arc<Ledger>, account: &AccountCredential, model: &str) -> Self {
         ledger.in_flight.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{:032x}", rand::random::<u128>());
         Self {
             call: Call {
-                id: format!("{:032x}", rand::random::<u128>()),
+                request_id: id.clone(),
+                id,
                 started_at: crate::subscriptions::now(),
                 provider: account.pool().into(),
                 account_id: account.id.clone(),
@@ -27,6 +66,16 @@ impl CallGuard {
             clients: None,
         }
     }
+    /// Only mark a refusal as intermediate once its successor exists.
+    /// If selection fails or the caller disconnects, it stays final.
+    pub fn after(mut self, previous: Option<Self>) -> Self {
+        if let Some(mut previous) = previous {
+            previous.call.is_retry = true;
+            self.call.request_id.clone_from(&previous.call.request_id);
+        }
+        self
+    }
+
     /// Records the call under its client and counts it in the client usage
     /// of its account.
     pub fn for_client(

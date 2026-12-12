@@ -65,7 +65,7 @@ mod tests;
 
 pub use attempt::forward;
 use attempt::*;
-pub(crate) use ledger::CallGuard;
+pub(crate) use ledger::{CallGuard, selection_refused};
 use request::*;
 pub use request::{
     ANTIGRAVITY_API, COPILOT_API, COPILOT_API_VERSION, COPILOT_USER_AGENT, endpoint,

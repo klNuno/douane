@@ -113,7 +113,7 @@ Model ids carry their provider prefix, for example `claude/...` or `codex/...`. 
 
 ## Clients
 
-The dashboard's **Set up a tool** page writes these settings for you, with your own address.
+On **Set up a tool**, choose Boite, Claude Code or an OpenAI-compatible client. Pick an account or connect one there. The new key can reach only that account. Copy the key before closing the dialog. Douane checks the key against its local model catalog without sending a prompt. The page confirms the first successful request separately.
 
 | Client | Settings |
 | --- | --- |
@@ -252,7 +252,7 @@ When an account is refused, it rests until the provider's own reset (its `retry-
 
 A reserve, set per account on the Accounts page or with `PATCH /admin/api/accounts/{id}` and `{"reserve_percent": 5}`, is a hard floor on the account's longest window (monthly over weekly over daily over five-hour): once that window reaches the floor, douane stops using the account, live conversations included, until it resets. To watch other windows, pick them on the Accounts page or send `"reserve_windows": ["five-hour", "weekly"]` (any of `five-hour`, `daily`, `weekly`, `monthly`; `[]` returns to the longest window): the account then stops as soon as one of them reaches the floor. Close to the floor, quotas are reread at most once a minute, so a burst can overshoot by a little.
 
-What is left of a week is lost at its reset, so the last hours before an account's weekly reset lift its limits: the reserve and client shares stop applying and the account serves until it runs out. The default is 6 hours; change it in Settings > End of the week or with `free_before_reset_hours` (0 to 168, 0 keeps the limits to the end). An account whose longest window is a month uses its monthly reset instead; accounts with only shorter windows are never lifted.
+By default, the last 6 hours before a weekly reset lift the reserve and client shares on longer windows. Five-hour caps stay in force. Change the interval in Settings > End of the week or with `free_before_reset_hours` (0 to 168). Set it to 0 to disable this override. An account whose longest window is a month uses its monthly reset instead. Accounts with only shorter windows never get this override.
 
 Banked resets for Claude and Codex appear on each account card. Claude grants two kinds: resets of the whole account, and resets of one model's week (Fable). Each kind has its own button with its count (Weekly, Fable); a click asks for confirmation and uses the one of that kind that expires first; `POST /admin/api/accounts/{id}/resets/redeem` takes `"scope": "account"` or `"model"`, and without it uses the one that expires first. Using one asks for confirmation, and a retried click reuses the same request id, so a double click cannot spend two.
 
@@ -263,10 +263,12 @@ Banked resets for Claude and Codex appear on each account card. Claude grants tw
 Every `/v1` call needs a client key, sent as the tool's API key (`Authorization: Bearer dk_...` or `x-api-key`); other keys, and every call while no client exists, get 401. Create clients on the **Clients** page, with `POST /admin/api/clients` or `douanectl client add`. The key is shown once; douane keeps only its hash.
 
 - **Access.** A client reaches every account, accounts connected later included, or only the providers, custom routes and single accounts you pick. `/v1/models` and `/v1/quotas` list only what it may use, and `/v1/quotas` leaves disabled accounts out.
-- **Shares.** A share is a percentage of each account-wide window (five hours, day, week, month) of every account of a provider. Shares of a provider add up to 100 % at most. What no share covers is common to every client. A client's unused share stays reserved for it until the last seventh of the window (the last day of a week), then any client may use it. With `share_release = "before-reset"` (Settings, End of the week) it stays reserved until `free_before_reset_hours` before the weekly reset instead. A client with no share uses the common part, then freed shares. A model family's own weekly window (Claude's Fable, Opus or Sonnet week) is split by the same shares, counting only calls to that family: a client past its part of the Fable week is held back on Fable alone. A client held back gets 429 until the window resets. In the hours before the weekly reset (`free_before_reset_hours`, see above), shares hold no one back.
+- **Shares.** Each share can be up to 100 % of an account's quota. A provider share applies to each of its accounts unless overridden. When shares total 100 % or less, the unassigned part is common. Unused shares on longer windows become common in the last seventh of the window (the last day of a week). With `share_release = "before-reset"`, they stay reserved until the end-of-week override above. Five-hour shares cap their holders and stay reserved until reset.
+- **Overlapping shares.** If shares on an account total more than 100 % (for example 95 % and 10 %), each holder has a cap but no guaranteed reservation. Whoever spends first uses the available quota.
+- **Limits.** Model families such as Claude's Fable, Opus or Sonnet can have their own weekly limits. A spent Fable share blocks only Fable. A share refusal returns 429 with `Retry-After` for the earliest possible return across the blocking windows, based on the latest readings.
 - **Usage.** Providers report usage per account, not per caller, so douane attributes it: each rise of a window goes to the clients whose calls ended on that account since the previous reading, weighted by tokens, or to the calls still running. A rise that no call through douane explains counts as outside use. Calls of several clients interleaving on one account make the split an estimate; one client per account keeps it exact.
 - **Consumption.** The **Clients** page shows, over 24 hours, 7 or 30 days, each client's tokens, calls, cache reads and errors, its part of the total, its tokens over time and its models, limits or not. `GET /admin/api/clients/stats?hours=168` returns the same totals by client, provider and model, and by client and hour.
-- **Quota bars.** With a client key, `/v1/quotas` shows a client holding a share of a provider each window as the part it has used of what it may use, so a full bar means it is held back. A client without a share sees each account's whole quota, other shares included. Percents are whole numbers.
+- **Quota bars.** In `/v1/quotas` a share holder sees usage relative to its own budget. A client without a share sees the account percentage it can still use after reservations. If 25 % remains and all of it is reserved for someone else, that client sees 0 % remaining.
 
 ```sh
 douanectl client add Family --pools claude --share claude=25 --key-file family.key
@@ -281,13 +283,14 @@ In Boite, paste the key in the subscription proxy settings.
 
 - Credentials stay in `auth_dir` as local files. They never appear in the dashboard, logs or errors, and refresh-token rotation is serialised and written to disk. The management API returns them in one place only, a [configuration export](#export-and-restore).
 - On Linux and macOS, `auth_dir` is mode 0700 and each credential file 0600. On Windows, douane removes inherited permissions from `auth_dir` and grants full control to the current user alone; keep the configuration under that user's own profile, for example `%LOCALAPPDATA%\douane`.
-- SQLite stores request metadata only: time, model, account, client, status, latency and token or cache counts.
+- SQLite stores request and attempt IDs, time, model, account, client, status, failure category, latency and token or cache counts. The dashboard counts the final outcome once and keeps usage from all attempts. Old rows remain independent requests.
+- `GET /admin/api/requests` pages through completed requests with their attempts. Filter by `client`, `errors=true` or the UTC range from `from` (inclusive) to `until` (exclusive) before paging. Pass `next` as `before` for older results. The default limit is 100 requests, at most 500. `/admin/api/calls` still lists individual attempts. Rows with `is_retry` share a `request_id` with their final result.
 - The default listener is loopback. To expose douane, put it behind a reverse proxy that authenticates the dashboard, and set `server.management_token_env` to require a bearer token on `/admin/api`. That token is separate from client keys.
 - Google OAuth clients for Gemini and Antigravity are read from `oauth-clients.json` beside `auth_dir`, or from `DOUANE_GEMINI_*` and `DOUANE_ANTIGRAVITY_*` environment variables; douane ships none.
 
 ## Export and restore
 
-**Settings > Backup** in the dashboard, or `GET /admin/api/export`, downloads `douane-export-<date>.json`: settings, disabled models, every account with its tokens and keys, and the clients with their key hashes, so their keys keep working after a restore. **Restore** reads that file into another douane. An account whose identity is already there is updated in place, the others are added; settings and disabled models are applied only when asked (`{"bundle": <file>, "settings": true}` on `POST /admin/api/restore`).
+**Settings > Backup** in the dashboard, or `GET /admin/api/export`, downloads `douane-export-<date>.json`: settings, disabled models, every account with its tokens and keys, and the clients with their key hashes, so their keys keep working after a restore. **Restore** reads that file into another douane. Accounts with an existing identity are updated. The others are added. Clients in the file replace existing clients with the same ID or key hash. Settings and disabled models are applied only when asked (`{"bundle": <file>, "settings": true}` on `POST /admin/api/restore`).
 
 The file holds live sign-ins. Refresh tokens rotate on use, so an account must live in one douane at a time: after restoring it elsewhere, remove it from the first one. Keep the file private and delete it once restored.
 

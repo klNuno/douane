@@ -1,6 +1,6 @@
 use crate::{
     ledger::Ledger,
-    scheduler::{Candidate, Scheduler, Strategy},
+    scheduler::{Candidate, Scheduler},
     settings::Config,
     subscriptions::{
         AccountCredential, AccountStore, AccountSummary, OAuthManager, QuotaService, ResetManager,
@@ -243,6 +243,26 @@ mod tests {
         }
     }
 
+    async fn client_quotas(state: Arc<AppState>, key: &str) -> serde_json::Value {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let response = crate::router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/quotas")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[tokio::test]
     async fn overbooked_account_caps_fail_over_and_match_public_quotas() {
         use axum::{body::Body, http::Request};
@@ -307,19 +327,7 @@ mod tests {
             vec![ids[1].clone()]
         );
 
-        let response = crate::router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/quotas")
-                    .header("authorization", format!("Bearer {key}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let view = client_quotas(state.clone(), &key).await;
         let entries = view["providers"][0]["entries"].as_array().unwrap();
         for (id, expected) in [(&ids[0], 0.0), (&ids[1], 100.0)] {
             let entry = entries.iter().find(|e| e["id"] == id.as_str()).unwrap();
@@ -358,13 +366,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 429);
-        // A spent share stays spent until the window resets: SDK clients
-        // (Claude Code, Codex) must stop at once instead of retrying for minutes.
+        // The cap lasts until the configured release. SDKs should not retry in a loop.
         let headers = response.headers();
         assert_eq!(headers["x-should-retry"], "false");
         let wait: i64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
         let reset = crate::subscriptions::parse_timestamp("2099-01-08T00:00:00Z").unwrap();
-        let expected = reset.unix_timestamp() - time::OffsetDateTime::now_utc().unix_timestamp();
+        let expected = reset.unix_timestamp()
+            - state.free_before_reset_seconds().await
+            - time::OffsetDateTime::now_utc().unix_timestamp();
         assert!(
             (expected - 60..=expected).contains(&wait),
             "{wait} vs {expected}"
@@ -394,7 +403,7 @@ mod tests {
             ..Default::default()
         };
         let (famille, _) = state.clients.create(patch("famille", Some(30.0))).unwrap();
-        let (perso, _) = state.clients.create(patch("perso", None)).unwrap();
+        let (perso, key) = state.clients.create(patch("perso", None)).unwrap();
         let (outsider, _) = state
             .clients
             .create(crate::clients::ClientPatch {
@@ -428,7 +437,13 @@ mod tests {
                     .map(|(_, accounts)| accounts[0].id.clone())
             }
         };
+        let view = client_quotas(state.clone(), &key).await;
+        let window = &view["providers"][0]["entries"][0]["windows"][0];
+        assert_eq!(window["remaining_percent"], 0.0);
+        assert_eq!(window["reset_at"], "2099-01-08T00:00:00Z");
         let refused = first(&perso).await.unwrap_err();
+        let release = crate::subscriptions::parse_timestamp("2099-01-07T00:00:00Z");
+        assert_eq!(share_refusal_reset(&refused), release);
         assert!(
             refused.starts_with(crate::clients::SHARE_USED_UP),
             "{refused}"
@@ -734,6 +749,63 @@ mod tests {
         // While the nearest reset is unavailable, the pin stays on "later".
         state.accounts.set_enabled(&soon, false).await.unwrap();
         assert_eq!(first(&state, Strategy::ResetFirst).await, later);
+    }
+
+    #[tokio::test]
+    async fn pinned_backups_follow_the_strategy_without_spending_a_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("auth");
+        config.server.database = directory.path().join("requests.sqlite");
+        config.settings.strategy = Strategy::RoundRobin;
+        let state = AppState::new(config, None).unwrap();
+        for name in ["one", "two", "three", "four"] {
+            state
+                .accounts
+                .import(
+                    json!({"type":"codex","access_token":"fixture","account_id":name,"name":name}),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let ids: Vec<_> = state
+            .accounts
+            .list()
+            .await
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        let [a, paid, b, c] = ids.as_slice() else {
+            panic!()
+        };
+        state.quotas.insert_for_test(credits_only(paid)).await;
+        state.affinity.lock().unwrap().bind("codex", "pinned", a);
+        let order = async |session| {
+            state
+                .candidates("codex/gpt-5.5", None, session)
+                .await
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(None).await, [a, b, c, paid].map(Clone::clone));
+        assert_eq!(order(None).await, [b, c, a, paid].map(Clone::clone));
+        assert_eq!(
+            order(Some("pinned")).await,
+            [a, c, b, paid].map(Clone::clone)
+        );
+        assert_eq!(order(None).await, [c, a, b, paid].map(Clone::clone));
+
+        state.config.write().await.settings.strategy = Strategy::Smart;
+        assert_eq!(order(None).await[0], *a);
+        assert_eq!(
+            order(Some("pinned")).await,
+            [a, b, c, paid].map(Clone::clone)
+        );
+        assert_eq!(order(None).await[0], *b);
     }
 
     #[tokio::test]

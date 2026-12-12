@@ -367,8 +367,10 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
     } else {
         None
     };
+    // Probe the transport without advancing the pool. The HTTP bridge
+    // selects once per forwarded turn, native sockets select below.
     let (model, candidates, session) =
-        match relay::choose(&state, &initial, &headers, client.as_ref(), true).await {
+        match relay::choose(&state, &initial, &headers, client.as_ref()).await {
             Ok(v) => v,
             Err(e) => {
                 if has_previous(&initial) {
@@ -406,7 +408,26 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
             return;
         }
     }
-    let mut candidates: VecDeque<_> = candidates.into();
+    let mut candidates: VecDeque<_> = match state
+        .candidates_for(
+            &format!("{}/{model}", provider.as_str()),
+            None,
+            session.as_deref(),
+            client.as_ref(),
+        )
+        .await
+    {
+        Ok((_, accounts)) => accounts.into(),
+        Err(reason) => {
+            relay::selection_refused(&state, client.as_ref(), &reason);
+            if has_previous(&initial) {
+                previous_not_found(&mut downstream, &initial).await;
+            } else {
+                reject(&mut downstream, &reason).await;
+            }
+            return;
+        }
+    };
     let mut attempted = BTreeSet::new();
     let Some((mut account, mut upstream)) = connect_pool(
         &state,
@@ -442,7 +463,14 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
         return;
     }
     let mut calls: BTreeMap<String, VecDeque<Option<CallGuard>>> = BTreeMap::new();
-    track_call(&mut calls, &state, &account, &initial, client.as_ref());
+    track_call(
+        &mut calls,
+        &state,
+        &account,
+        &initial,
+        client.as_ref(),
+        None,
+    );
     // Retain at most one request, and release its payload on the first forwarded event.
     let mut retry_request = Some(initial);
     // One token renewal per client request, so a token the provider keeps
@@ -485,7 +513,7 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                                 }
                                 // Reuse the socket only if its subscription can
                                 // still serve the model in the selected pool.
-                                match relay::choose(&state, &body, &headers, client.as_ref(), false).await {
+                                match relay::choose(&state, &body, &headers, client.as_ref()).await {
                                     Ok((model, choices, _)) if choices.iter().any(|choice| choice.id == account.id) => model,
                                     result => {
                                         if has_previous(&body) {
@@ -503,11 +531,13 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                                 model.strip_prefix(&format!("{}/", provider.as_str())).unwrap_or(model).to_owned()
                             };
                             if (requested.contains('/') || !account.models.is_empty()) && !account.models.contains(&requested) {
+                                relay::selection_refused(&state, client.as_ref(), "subscription unavailable");
                                 reject(&mut downstream, "a websocket session cannot switch provider or subscription").await;
                                 break;
                             }
                             let qualified = format!("{}/{}", provider.as_str(), requested);
                             if state.config.read().await.disabled_models.contains(&qualified) {
+                                relay::selection_refused(&state, client.as_ref(), "model is disabled");
                                 reject(&mut downstream, "this model is disabled").await;
                                 break;
                             }
@@ -533,6 +563,7 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                                 let Some((replacement, socket)) = connect_replacement(
                                     &state, &headers, session.as_deref(), &requested, provider, &mut attempted,
                                 ).await else {
+                                    relay::selection_refused(&state, client.as_ref(), "subscription unavailable");
                                     reject(&mut downstream, "no eligible replacement subscription; reconnect with full input").await;
                                     break;
                                 };
@@ -551,7 +582,7 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                             }
                             retry_request = if pending == 0 { Some(body.clone()) } else { None };
                             renewed_turn = false;
-                            track_call(&mut calls, &state, &account, &body, client.as_ref());
+                            track_call(&mut calls, &state, &account, &body, client.as_ref(), None);
                         } else {
                             // A cancellation/steering message makes replaying the retained create unsafe.
                             retry_request = None;
@@ -590,6 +621,7 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                                 calls.iter().find(|(_, q)| !q.is_empty()).map(|(lane, _)| lane.clone())
                             } else { None };
                             let observed_lane = fallback_lane.as_deref().unwrap_or(lane);
+                            let mut previous = None;
                             let mut empty = false;
                             if let Some(queue) = calls.get_mut(observed_lane) {
                                 if let Some(Some(call)) = queue.front_mut() {
@@ -599,8 +631,8 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                                         call.fail(&failure.diagnostic);
                                     }
                                 }
-                                if terminal {
-                                    queue.pop_front();
+                                if terminal || can_retry {
+                                    previous = queue.pop_front().flatten();
                                 }
                                 empty = queue.is_empty();
                             }
@@ -642,7 +674,7 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                                             reject(&mut downstream, "replacement websocket send failed; reconnect with full input").await;
                                             break;
                                         }
-                                        track_call(&mut calls, &state, &account, &request, client.as_ref());
+                                        track_call(&mut calls, &state, &account, &request, client.as_ref(), previous);
                                         retry_request = Some(request);
                                         last_upstream = tokio::time::Instant::now();
                                         // Retry never consumes a client's already forwarded event or previous response.
@@ -706,6 +738,7 @@ fn track_call(
     account: &AccountCredential,
     value: &Value,
     client: Option<&crate::clients::Client>,
+    previous: Option<CallGuard>,
 ) {
     // Warmup prepares upstream cache state and consumes no inference quota.
     let lane = value["stream_id"].as_str().unwrap_or("").to_owned();
@@ -715,6 +748,7 @@ fn track_call(
             account,
             value["model"].as_str().unwrap_or(""),
         )
+        .after(previous)
         .for_client(&state.clients, client)
     });
     calls.entry(lane).or_default().push_back(call);

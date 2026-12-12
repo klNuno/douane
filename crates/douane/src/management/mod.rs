@@ -141,6 +141,19 @@ pub struct Params {
 pub async fn calls(State(state): State<Arc<AppState>>, Query(q): Query<Params>) -> Json<Value> {
     Json(json!({"calls":state.ledger.calls(q.limit.unwrap_or(100)).await}))
 }
+pub async fn requests(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<crate::ledger::History>,
+) -> Response {
+    match state.ledger.requests(query).await {
+        Some(page) => Json(page).into_response(),
+        None => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "request history unavailable",
+        ),
+    }
+}
+
 pub async fn summary(State(state): State<Arc<AppState>>) -> Json<Value> {
     let accounts = state.accounts.list().await;
     let l = &state.ledger;

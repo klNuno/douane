@@ -63,6 +63,7 @@ struct Mock {
     items_before_empty_completion: AtomicBool,
     refusal: Mutex<Option<(u16, Value)>>,
     http_failure: Mutex<Option<Value>>,
+    first_sse: Mutex<Option<String>>,
     /// The refusal reports its Codex window at 100%, a used-up subscription.
     refusal_exhausted: AtomicBool,
     omit_refusal_usage: AtomicBool,
@@ -271,12 +272,9 @@ impl Fixture {
     async fn calls(&self, count: usize) -> Vec<Call> {
         timeout(WAIT, async {
             loop {
-                if self.state.ledger.requests.load(Ordering::Relaxed) >= count as u64 {
-                    self.state.ledger.flush().await;
-                    let calls = self.state.ledger.calls(100).await;
-                    if calls.len() >= count {
-                        return calls;
-                    }
+                let calls = self.state.ledger.calls(100).await;
+                if calls.len() >= count {
+                    return calls;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -381,6 +379,17 @@ async fn mock_http(
             [("anthropic-ratelimit-requests-remaining", "4")],
             axum::Json(json!({"type":"message","role":"assistant","content":[{"type":"text","text":"OK"}]})),
         ).into_response();
+    }
+    if let Some(data) = mock.first_sse.lock().unwrap().take() {
+        let mut frame = Bytes::from(format!(": ping\r\n\r\n{data}"));
+        let chunks = [frame.split_to(12), frame];
+        return (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(futures_util::stream::iter(
+                chunks.map(Ok::<_, std::io::Error>),
+            )),
+        )
+            .into_response();
     }
     if let Some(failure) = mock.http_failure.lock().unwrap().as_ref() {
         let end = if *mock.trailing_frame.lock().unwrap() {
@@ -1153,6 +1162,7 @@ async fn rate_or_auth_failure_rotates_inside_provider_then_pins_the_replacement_
             assert_eq!(request.body["prompt_cache_key"], "stable-http-cache");
         }
         let calls = fixture.calls(3).await;
+        assert_retry_counts(&fixture, &calls, 2).await;
         assert_eq!(
             calls
                 .iter()
@@ -1237,6 +1247,16 @@ async fn disabling_model_rejects_http_new_socket_and_next_turn_on_existing_socke
         1,
         "disabled inference must never reach upstream"
     );
+    let calls = fixture.state.ledger.calls(10).await;
+    assert_eq!(calls.len(), 4);
+    for call in calls.iter().filter(|c| c.status != 200) {
+        assert_eq!(call.status, 503);
+        assert!(call.client_id.is_some() && call.account_id.is_empty());
+        assert_eq!(call.error.as_deref(), Some("model is disabled"));
+        let row = json!(call).to_string();
+        assert!(!row.contains("blocked") && !row.contains(&fixture.key));
+    }
+    assert_eq!(fixture.state.ledger.errors.load(Ordering::Relaxed), 3);
 }
 
 async fn terminal(socket: &mut ClientSocket) -> Value {
@@ -1359,6 +1379,7 @@ async fn native_websocket_failover_before_output_preserves_cache_and_pins_replac
         }
         let _ = fresh.close(None).await;
         let calls = fixture.calls(4).await;
+        assert_retry_counts(&fixture, &calls, 3).await;
         assert_eq!(calls.iter().filter(|c| c.error.is_some()).count(), 1);
         assert_eq!(
             calls
@@ -2692,4 +2713,226 @@ async fn claude_token_counting_reaches_the_provider() {
         counted.json::<Value>().await.unwrap(),
         json!({"input_tokens":12})
     );
+}
+
+async fn assert_retry_counts(fixture: &Fixture, calls: &[Call], requests: u64) {
+    let ledger = &fixture.state.ledger;
+    assert_eq!(ledger.requests.load(Ordering::Relaxed), requests);
+    assert_eq!(ledger.errors.load(Ordering::Relaxed), 0);
+    let stats = ledger.client_stats(String::new()).await;
+    assert_eq!(stats.totals.len(), 1);
+    let total = &stats.totals[0];
+    assert_eq!(
+        (total.calls, total.errors, total.input_tokens),
+        (requests, 0, requests * 100)
+    );
+    assert_eq!(stats.hours.iter().map(|h| h.calls).sum::<u64>(), requests);
+    let retry = calls.iter().find(|row| row.is_retry).unwrap();
+    assert_eq!(retry.request_id, retry.id);
+    assert!(retry.error.is_some());
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r.request_id == retry.request_id && !r.is_retry)
+            .count(),
+        1
+    );
+    assert_eq!(calls.iter().filter(|r| r.is_retry).count(), 1);
+}
+
+#[tokio::test]
+async fn bridged_websockets_rotate_once_per_request() {
+    let fixture = Fixture::new(&[("xai", "left"), ("xai", "right")], Strategy::RoundRobin).await;
+    for session in ["one", "two", "three", "four"] {
+        let mut socket = fixture.socket(session).await;
+        send(
+            &mut socket,
+            json!({"type":"response.create","model":"xai/gpt-test","input":"hello"}),
+        )
+        .await;
+        assert_eq!(terminal(&mut socket).await["type"], "response.completed");
+    }
+    let attempts = fixture.received();
+    assert_eq!(attempts.len(), 4);
+    assert_ne!(
+        attempts[0].headers["authorization"],
+        attempts[1].headers["authorization"]
+    );
+    assert_eq!(
+        attempts[0].headers["authorization"],
+        attempts[2].headers["authorization"]
+    );
+    assert_eq!(
+        attempts[1].headers["authorization"],
+        attempts[3].headers["authorization"]
+    );
+}
+
+#[tokio::test]
+async fn codex_initial_sse_quota_refusal_retries_before_any_output() {
+    for stream in [false, true] {
+        let fixture = Fixture::new(&[("codex", "a"), ("codex", "b")], Strategy::FillFirst).await;
+        let failure = json!({"type":"error","status":429,"error":{"code":"usage_limit_reached","message":"private refusal","retry_after":3600}});
+        *fixture.mock.first_sse.lock().unwrap() = Some(format!("data: {failure}"));
+        let answer = fixture
+            .post(
+                "/v1/responses",
+                "turn",
+                json!({"model":"gpt-test","input":"hello","stream":stream}),
+            )
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = answer.text().await.unwrap();
+        assert!(
+            body.contains(TEXT) && !body.contains("private refusal") && !body.contains(": ping")
+        );
+        let attempts = fixture.received();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(
+            attempts[0].headers["authorization"],
+            attempts[1].headers["authorization"]
+        );
+        let calls = fixture.calls(2).await;
+        assert_retry_counts(&fixture, &calls, 1).await;
+        let refused = calls.iter().find(|c| c.status == 429).unwrap();
+        assert_eq!(
+            summary(&fixture, &refused.account_id).await.status,
+            "cooldown"
+        );
+        assert!(!json!(refused).to_string().contains("private refusal"));
+    }
+}
+
+#[tokio::test]
+async fn codex_sse_never_replays_started_or_dependent_requests() {
+    for stream in [true, false] {
+        for (prefix, previous, status, usage) in [
+            (
+                "{\"type\":\"response.created\"}\n\ndata: ",
+                Value::Null,
+                429,
+                Value::Null,
+            ),
+            ("", json!("prior"), 429, Value::Null),
+            ("", Value::Null, 503, Value::Null),
+            ("", Value::Null, 429, json!({"output_tokens":5})),
+        ] {
+            let fixture =
+                Fixture::new(&[("codex", "a"), ("codex", "b")], Strategy::FillFirst).await;
+            let failure =
+                json!({"type":"error","status":status,"error":{"message":"refused"},"usage":usage});
+            *fixture.mock.first_sse.lock().unwrap() = Some(format!("data: {prefix}{failure}\n\n"));
+            let answer = fixture.post("/v1/responses", "turn", json!({"model":"gpt-test","previous_response_id":previous,"input":[],"stream":stream})).await;
+            if stream {
+                assert!(answer.text().await.unwrap().contains("refused"));
+            } else {
+                assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+            }
+            assert_eq!(fixture.received().len(), 1);
+            let call = &fixture.calls(1).await[0];
+            assert_eq!(call.status, status);
+            assert_eq!(
+                call.output_tokens,
+                usage["output_tokens"].as_u64().unwrap_or(0)
+            );
+            assert!(!call.is_retry);
+        }
+    }
+}
+
+#[tokio::test]
+async fn renewed_http_request_keeps_the_401_attempt() {
+    let fixture = Fixture::new(&[("codex", "alpha")], Strategy::FillFirst).await;
+    revoked_codex(&fixture).await;
+    *fixture.mock.rejected_token.lock().unwrap() = Some("Bearer fixture-alpha".into());
+    fixture.mock.rejected_status.store(401, Ordering::Relaxed);
+    let response = fixture
+        .post(
+            "/v1/responses",
+            "renew",
+            json!({"model":"gpt-test","input":"hello"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fixture.received().len(), 2);
+    let calls = fixture.state.ledger.calls(10).await;
+    assert_eq!(calls.len(), 2);
+    assert_retry_counts(&fixture, &calls, 1).await;
+}
+
+#[tokio::test]
+async fn only_the_last_http_refusal_counts_but_all_usage_survives() {
+    let fixture = Fixture::new(&[("codex", "a"), ("codex", "b")], Strategy::FillFirst).await;
+    *fixture.mock.refusal.lock().unwrap() = Some((
+        429,
+        json!({"error":{"message":"private refusal"},"usage":{"input_tokens":7}}),
+    ));
+    let response = fixture
+        .post(
+            "/v1/responses",
+            "turn",
+            json!({"model":"gpt-test","input":"hello"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let calls = fixture.calls(2).await;
+    assert_eq!(calls.iter().filter(|c| c.is_retry).count(), 1);
+    assert_eq!(calls[0].request_id, calls[1].request_id);
+    assert_eq!(fixture.state.ledger.errors.load(Ordering::Relaxed), 1);
+    let stats = fixture.state.ledger.client_stats(String::new()).await;
+    let total = &stats.totals[0];
+    assert_eq!((total.calls, total.errors, total.input_tokens), (1, 1, 14));
+    assert!(!json!(calls).to_string().contains("private refusal"));
+}
+
+#[tokio::test]
+async fn a_selection_refusal_never_logs_the_supplied_model_or_session() {
+    let fixture = Fixture::new(&[("codex", "a")], Strategy::FillFirst).await;
+    let answer = fixture
+        .post(
+            "/v1/responses",
+            "private-session",
+            json!({
+                "model":"private-model", "input":"private-input",
+                "metadata":{"request_id":"private-id"}
+            }),
+        )
+        .await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let calls = fixture.state.ledger.calls(1).await;
+    let call = &calls[0];
+    assert!(call.client_id.is_some());
+    assert_eq!(call.request_id, call.id);
+    assert!(!call.is_retry);
+    assert!(!json!(call).to_string().contains("private-"));
+    assert!(fixture.received().is_empty());
+}
+
+#[tokio::test]
+async fn the_last_attempt_also_determines_the_http_error() {
+    let fixture = Fixture::new(
+        &[
+            ("openai_compatible", "alpha"),
+            ("openai_compatible", "beta"),
+        ],
+        Strategy::FillFirst,
+    )
+    .await;
+    let second = fixture.accounts.iter().max_by_key(|a| &a.0).unwrap();
+    *fixture.mock.refusal.lock().unwrap() = Some((429, json!({"error":{"message":"first"}})));
+    *fixture.mock.rejected_token.lock().unwrap() = Some(format!("Bearer fixture-{}", second.2));
+    fixture.mock.rejected_status.store(401, Ordering::Relaxed);
+    let response = fixture
+        .post(
+            "/v1/responses",
+            "turn",
+            json!({"model":"openai_compatible/gpt-test","input":"hello"}),
+        )
+        .await;
+    let calls = fixture.calls(2).await;
+    assert_eq!(calls.iter().find(|c| c.is_retry).unwrap().status, 429);
+    let final_status = calls.iter().find(|c| !c.is_retry).unwrap().status;
+    assert_eq!(final_status, 401);
+    assert_eq!(response.status().as_u16(), final_status);
+    assert!(!response.text().await.unwrap().contains("first"));
 }
