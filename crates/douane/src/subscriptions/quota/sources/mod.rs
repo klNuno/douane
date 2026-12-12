@@ -499,15 +499,27 @@ pub(super) fn parse_codex(value: &Value, observed: time::OffsetDateTime) -> Vec<
                 .map(crate::subscriptions::cooldown::duration_window)
                 .unwrap_or_else(|| default_id.into());
             let used = number(field(window, &["used_percent", "usedPercent"]));
+            let reset_at = reset(
+                field(window, &["reset_at", "resetAt"]),
+                field(window, &["reset_after_seconds", "resetAfterSeconds"]),
+                observed,
+            );
+            let length = duration.filter(|seconds| *seconds > 0.0);
+            if used.is_some_and(|used| {
+                crate::subscriptions::cooldown::codex_placeholder(
+                    used,
+                    length,
+                    reset_at.as_deref().and_then(parse_timestamp),
+                    observed,
+                )
+            }) {
+                continue;
+            }
             windows.push(QuotaWindow {
                 id: format!("{prefix}{id}"),
                 label: format!("{label} {}", codex_window_label(&id)),
                 remaining_percent: remaining(used),
-                reset_at: reset(
-                    field(window, &["reset_at", "resetAt"]),
-                    field(window, &["reset_after_seconds", "resetAfterSeconds"]),
-                    observed,
-                ),
+                reset_at,
                 used,
                 limit: Some(100.0),
             });

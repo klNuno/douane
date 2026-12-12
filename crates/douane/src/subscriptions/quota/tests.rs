@@ -132,6 +132,64 @@ async fn codex_reset_after_seconds_matches_retry_after_with_subsecond_received()
     upstream.abort();
 }
 
+/// A Pro plan reports its weekly allowance as the primary bucket and sends an
+/// empty secondary bucket: 0 % used, no window length, a reset 0 s away. That
+/// placeholder must not read as a full week, alone or beside the real bucket.
+#[tokio::test]
+async fn codex_placeholder_header_bucket_does_not_read_as_a_full_window() {
+    use time::{Duration, OffsetDateTime};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+    let service = QuotaService::new(reqwest::Client::new(), store.clone());
+    let summary = store
+        .import(
+            json!({"type":"codex","access_token":"fixture","account_id":"codex-pro"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let credential = store.get(&summary.id).await.unwrap();
+    let at = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let reset = at + Duration::days(6);
+    let placeholder = |headers: &mut reqwest::header::HeaderMap| {
+        headers.insert("x-codex-secondary-used-percent", "0".parse().unwrap());
+        headers.insert("x-codex-secondary-window-minutes", "0".parse().unwrap());
+        headers.insert(
+            "x-codex-secondary-reset-after-seconds",
+            "0".parse().unwrap(),
+        );
+    };
+    let mut real = reqwest::header::HeaderMap::new();
+    real.insert("x-codex-primary-used-percent", "26".parse().unwrap());
+    real.insert("x-codex-primary-window-minutes", "10080".parse().unwrap());
+    real.insert(
+        "x-codex-primary-reset-at",
+        reset.unix_timestamp().to_string().parse().unwrap(),
+    );
+    placeholder(&mut real);
+    let mut empty = reqwest::header::HeaderMap::new();
+    placeholder(&mut empty);
+
+    for (headers, offset) in [(&real, 0), (&empty, 10)] {
+        service
+            .observe_response_headers_at(&credential, headers, at + Duration::seconds(offset), true)
+            .await;
+        let snapshot = service.get(&summary.id).await.unwrap();
+        let weekly: Vec<_> = snapshot
+            .windows
+            .iter()
+            .filter(|w| w.id == "weekly")
+            .collect();
+        assert_eq!(weekly.len(), 1, "{:?}", snapshot.windows);
+        assert_eq!(weekly[0].remaining_percent, Some(74.0));
+        assert_eq!(
+            weekly[0].reset_at.as_deref(),
+            Some(timestamp(reset).as_str())
+        );
+    }
+}
+
 #[tokio::test]
 async fn successful_codex_zero_header_before_poll_does_not_pause_and_jitter_does_not_rewrite() {
     use time::{Duration, OffsetDateTime};
@@ -1802,6 +1860,26 @@ fn codex_percentages_and_reset_instants_come_from_the_same_windows() {
     assert_eq!(windows[1].remaining_percent, Some(23.5));
     assert_eq!(windows[1].reset_at, windows[2].reset_at);
     assert_eq!(windows[2].id, "code-review-five-hour");
+}
+
+#[test]
+fn codex_usage_skips_an_empty_bucket_beside_the_weekly_one() {
+    let windows = parse_codex(
+        &json!({"rate_limit":{
+            "primary_window":{"used_percent":26,"reset_after_seconds":500000,"limit_window_seconds":604800},
+            "secondary_window":{"used_percent":0,"reset_after_seconds":0,"limit_window_seconds":0}
+        }}),
+        observed(),
+    );
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(windows[0].id, "weekly");
+    assert_eq!(windows[0].remaining_percent, Some(74.0));
+    // An untouched real window still counts: its reset lies ahead.
+    let fresh = parse_codex(
+        &json!({"rate_limit":{"primary_window":{"used_percent":0,"reset_after_seconds":2592000,"limit_window_seconds":2592000}}}),
+        observed(),
+    );
+    assert_eq!(fresh[0].remaining_percent, Some(100.0));
 }
 
 #[test]
