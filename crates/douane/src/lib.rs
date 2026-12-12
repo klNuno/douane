@@ -58,11 +58,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/models/refresh", post(management::refresh_models))
         .route("/models/{*id}", patch(management::set_model))
         .route("/calls", get(management::calls))
+        .route("/requests", get(management::requests))
         .route(
             "/clients",
             get(management::clients).post(management::create_client),
         )
         .route("/clients/stats", get(management::client_stats))
+        .route("/clients/models", get(management::client_models))
         .route(
             "/clients/{id}",
             patch(management::update_client).delete(management::delete_client),

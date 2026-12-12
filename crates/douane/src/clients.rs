@@ -176,7 +176,8 @@ impl Client {
                     .is_some_and(|pool| access.allows_in(pool, &borrow.home))
         });
         for (id, borrow) in &mut self.borrows {
-            if let (Some((_, lent)), Some((_, home))) = (accounts.get(id), accounts.get(&borrow.home))
+            if let (Some((_, lent)), Some((_, home))) =
+                (accounts.get(id), accounts.get(&borrow.home))
             {
                 if *home > 0.0 {
                     borrow.scale = lent / home;
@@ -413,6 +414,12 @@ struct Reading {
     kind: &'static str,
     used: f64,
     reset: i64,
+}
+
+struct Budget {
+    mine: f64,
+    remaining: f64,
+    blocked_until: Option<i64>,
 }
 
 fn readings(snapshot: &QuotaSnapshot) -> Vec<Reading> {
@@ -1070,7 +1077,11 @@ impl Clients {
                     *window.clients.entry(client.clone()).or_default() += delta * weight / total;
                     if reading.kind == "weekly" {
                         if let Some((home, scale)) = borrowers.get(client) {
-                            charges.push((home.clone(), client.clone(), delta * weight / total * scale));
+                            charges.push((
+                                home.clone(),
+                                client.clone(),
+                                delta * weight / total * scale,
+                            ));
                         }
                     }
                 }
@@ -1154,7 +1165,7 @@ impl Clients {
         reading: &Reading,
         now: i64,
         last_seventh: bool,
-    ) -> (f64, f64, bool) {
+    ) -> Budget {
         // Borrowed accounts charge their borrowers on this account's week.
         let lent: Vec<(String, String, f64)> = if reading.kind == "weekly" {
             self.read()
@@ -1220,16 +1231,15 @@ impl Clients {
         } else {
             None
         };
-        let length = if kind_family(reading.kind).is_some() {
-            604_800.0
+        let reserved_until = if last_seventh && reading.kind != "five-hour" {
+            // Family windows are weekly. Round down the duration so release
+            // never starts a second before the last seventh.
+            let length = window_seconds(reading.kind).unwrap_or(604_800.0);
+            reading.reset - (length / 7.0) as i64
         } else {
-            window_seconds(reading.kind).unwrap_or(0.0)
+            reading.reset
         };
-        let free = if overbooked
-            || (last_seventh
-                && reading.kind != "five-hour"
-                && (reading.reset - now) as f64 <= length / 7.0)
-        {
+        let reserved = if overbooked || now >= reserved_until {
             0.0
         } else {
             holders
@@ -1238,18 +1248,23 @@ impl Clients {
                 .map(|(id, share)| (share - used_by(id)).max(0.0))
                 .sum()
         };
-        let remaining = (physical - free).max(0.0);
-        (
+        let remaining = (physical - reserved).max(0.0);
+        let blocked_until = if cap.is_some_and(|c| c <= 1e-9) {
+            Some(reading.reset)
+        } else if reserved > 0.0 && physical <= reserved + 1e-9 {
+            Some(reserved_until)
+        } else {
+            None
+        };
+        Budget {
             mine,
-            cap.map_or(remaining, |c| remaining.min(c)),
-            cap.is_some_and(|c| c <= 1e-9) || (free > 0.0 && physical <= free + 1e-9),
-        )
+            remaining: cap.map_or(remaining, |c| remaining.min(c)),
+            blocked_until,
+        }
     }
 
-    /// The reset of the window where reservations or an overbooked holder's
-    /// own cap forbid another call; `None` when shares allow it.
-    /// Within `free_before` seconds of the account's weekly reset, shares
-    /// no longer hold anyone back on longer windows. Five-hour limits stay enforced.
+    /// The first time all applicable shares allow another call. The final
+    /// hours of the longest window lift longer limits but never five-hour ones.
     pub fn share_blocks(
         &self,
         client: Option<&Client>,
@@ -1279,33 +1294,49 @@ impl Clients {
             return None;
         }
         let release = release.into();
-        let weekly_free = snapshot.longest_window_ends_within(release.before_reset, now);
         let me = client.map(|c| c.id.as_str()).unwrap_or("");
-        readings(snapshot)
-            .into_iter()
-            .filter(|r| r.reset > now)
-            .filter(|r| !weekly_free || r.kind == "five-hour")
-            .filter(|r| kind_family(r.kind).is_none() || kind_counts(r.kind, model))
-            .find(|reading| {
-                self.budget(
-                    &holders,
-                    me,
-                    &account.id,
-                    reading,
-                    now,
-                    release.last_seventh,
-                )
-                .2
-            })
-            .map(|r| r.reset)
+        let mut short = now;
+        let mut longer = now;
+        for reading in readings(snapshot) {
+            if reading.reset <= now || !kind_counts(reading.kind, model) {
+                continue;
+            }
+            let budget = self.budget(
+                &holders,
+                me,
+                &account.id,
+                &reading,
+                now,
+                release.last_seventh,
+            );
+            if let Some(until) = budget.blocked_until {
+                if reading.kind == "five-hour" {
+                    short = until;
+                } else {
+                    longer = longer.max(until);
+                }
+            }
+        }
+        // A release can start before the five-hour cap lifts, or even
+        // finish by then. Check the same longest-window rule as the view.
+        if longer > short && release.before_reset > 0 {
+            for window in &snapshot.windows {
+                let Some(reset) = window.reset_at.as_deref().and_then(parse_timestamp) else {
+                    continue;
+                };
+                let at = short.max(reset.unix_timestamp() - release.before_reset);
+                if at < longer && snapshot.longest_window_ends_within(release.before_reset, at) {
+                    longer = at;
+                }
+            }
+        }
+        let retry = short.max(longer);
+        (retry > now).then_some(retry)
     }
 
-    /// The snapshot as `client` sees it: with an effective share, each
-    /// account-wide window shows the part of what it may use that it has
-    /// used, so a bar at 100% means it is held back. A client without a share
-    /// sees the account's whole quota, other shares included.
-    /// Longer windows whose shares are freed before the weekly reset stay raw.
-    /// Five-hour windows always show the client's capped budget.
+    /// Holders see their remaining budget as a fraction of their own total.
+    /// Other clients see the account percentage they can still spend.
+    /// Keep raw measurements when no reservation affects the balance.
     pub fn client_view(
         &self,
         client: &Client,
@@ -1314,12 +1345,13 @@ impl Clients {
         now: i64,
         release: impl Into<Release>,
     ) -> QuotaSnapshot {
-        if client.share_for(pool, &snapshot.account_id).is_none() {
+        let holders = self.holders(pool, &snapshot.account_id);
+        if holders.is_empty() {
             return snapshot;
         }
+        let holder = holders.iter().any(|(id, _)| id == &client.id);
         let release = release.into();
         let weekly_free = snapshot.longest_window_ends_within(release.before_reset, now);
-        let holders = self.holders(pool, &snapshot.account_id);
         let account = snapshot.account_id.clone();
         let readings = readings(&snapshot);
         for window in &mut snapshot.windows {
@@ -1332,7 +1364,7 @@ impl Clients {
             if reading.reset <= now || (weekly_free && reading.kind != "five-hour") {
                 continue;
             }
-            let (mine, remaining, _) = self.budget(
+            let budget = self.budget(
                 &holders,
                 &client.id,
                 &account,
@@ -1340,13 +1372,19 @@ impl Clients {
                 now,
                 release.last_seventh,
             );
-            let budget = mine + remaining;
-            let used = if budget <= 1e-9 {
-                100.0
+            let remaining = if budget.blocked_until.is_some() {
+                0.0
+            } else if !holder {
+                if budget.remaining >= 100.0 - reading.used {
+                    continue;
+                }
+                budget.remaining
+            } else if budget.mine + budget.remaining <= 1e-9 {
+                0.0
             } else {
-                (mine / budget * 100.0).clamp(0.0, 100.0)
+                100.0 - (budget.mine / (budget.mine + budget.remaining) * 100.0).clamp(0.0, 100.0)
             };
-            window.remaining_percent = Some(100.0 - used);
+            window.remaining_percent = Some(remaining);
             window.used = None;
             window.limit = None;
         }
@@ -1431,7 +1469,7 @@ mod tests {
         clients.observe(&full, NOW);
         assert_eq!(
             clients.share_blocks(Some(&unshared), &account("a"), Some(&full), NOW, 0),
-            Some(reset)
+            Some(reset - 86_400)
         );
     }
 
@@ -1466,7 +1504,7 @@ mod tests {
         assert_eq!(blocks(&big), None);
         clients.call_ended("a", Some(&big.id), 0.01);
         // 2.7 points: 7.3 left, inside small's part.
-        assert_eq!(blocks(&big), Some(reset));
+        assert_eq!(blocks(&big), Some(reset - 86_400));
         assert_eq!(blocks(&small), None);
     }
 
@@ -1501,7 +1539,7 @@ mod tests {
         assert_eq!(blocks(), None);
         // What runs after that rise still counts in full.
         clients.call_ended("a", Some(&large.id), 1.0);
-        assert_eq!(blocks(), Some(reset));
+        assert_eq!(blocks(), Some(reset - 86_400));
     }
 
     #[test]
@@ -1532,10 +1570,10 @@ mod tests {
         let new = clients.call_started("a", Some(&large.id));
         clients.call_finished(new, 1.0);
         clients.observe(&reading, NOW);
-        assert_eq!(blocks(), Some(reset));
+        assert_eq!(blocks(), Some(reset - 86_400));
         // The old call ends: its point was in the reading, nothing more.
         clients.call_finished(old, 1.0);
-        assert_eq!(blocks(), Some(reset));
+        assert_eq!(blocks(), Some(reset - 86_400));
     }
 
     #[test]
@@ -1564,7 +1602,7 @@ mod tests {
         clients.call_finished(cheap, 0.1);
         clients.call_ended("a", Some(&large.id), 1.0);
         let blocks = clients.share_blocks(Some(&large), &account("a"), Some(&reading), NOW, 0);
-        assert_eq!(blocks, Some(reset));
+        assert_eq!(blocks, Some(reset - 86_400));
     }
 
     #[test]
@@ -1595,7 +1633,7 @@ mod tests {
         let new = clients.call_started("a", Some(&large.id));
         clients.call_finished(new, 1.0);
         let blocks = clients.share_blocks(Some(&large), &account("a"), Some(&reading), NOW, 0);
-        assert_eq!(blocks, Some(reset));
+        assert_eq!(blocks, Some(reset - 86_400));
     }
 
     #[test]
@@ -1858,7 +1896,7 @@ mod tests {
                 NOW,
                 0
             ),
-            Some(reset)
+            Some(reset - 86_400)
         );
         // An account override never authorizes access, even to an unlisted pool.
         let (restricted, _) = clients
@@ -2137,8 +2175,11 @@ mod tests {
             clients.share_blocks_for(Some(c), &a, Some(&full), NOW, reserved, model)
         };
         // Pote's unused 40 points of Fable stay pote's: moi is held back on Fable only.
-        assert_eq!(blocks(&moi, "claude-fable-5-2"), Some(reset));
-        assert_eq!(blocks(&moi, "claude/claude-fable-5-2"), Some(reset));
+        assert_eq!(blocks(&moi, "claude-fable-5-2"), Some(reset - 6 * 3600));
+        assert_eq!(
+            blocks(&moi, "claude/claude-fable-5-2"),
+            Some(reset - 6 * 3600)
+        );
         assert_eq!(blocks(&moi, "claude-opus-5-5"), None);
         assert_eq!(blocks(&pote, "claude-fable-5-2"), None);
         // The Opus call was never charged to the Fable week.
@@ -2223,7 +2264,8 @@ mod tests {
             .unwrap();
         assert_eq!(x5_week.charged[&pote.id], 15.0);
         let full = snapshot("x5", 60.0, reset);
-        let blocks = |c: &Client| clients.share_blocks_for(Some(c), &x5, Some(&full), NOW, reserved, "");
+        let blocks =
+            |c: &Client| clients.share_blocks_for(Some(c), &x5, Some(&full), NOW, reserved, "");
         let bar = |c: &Client| {
             clients
                 .client_view(c, full.clone(), "claude", NOW, reserved)
@@ -2239,7 +2281,8 @@ mod tests {
         clients.call_ended("x5", Some(&moi.id), 1.0);
         clients.observe(&snapshot("x5", 95.0, reset), NOW);
         let full = snapshot("x5", 95.0, reset);
-        let blocks = |c: &Client| clients.share_blocks_for(Some(c), &x5, Some(&full), NOW, reserved, "");
+        let blocks =
+            |c: &Client| clients.share_blocks_for(Some(c), &x5, Some(&full), NOW, reserved, "");
         assert_eq!(blocks(&moi), Some(reset));
         assert_eq!(blocks(&pote), None);
         clients.call_ended("x5", Some(&pote.id), 1.0);
@@ -2364,7 +2407,7 @@ mod tests {
         // Moi has used its 50: pote's unused 30 stay pote's.
         assert_eq!(
             clients.share_blocks(Some(&moi), &a, Some(&full), NOW, reserved),
-            Some(reset)
+            Some(reset - 6 * 3600)
         );
         // In the last day of the week the default opens them, this release does not.
         let late = reset - 20 * 3600;
@@ -2374,7 +2417,7 @@ mod tests {
         );
         assert_eq!(
             clients.share_blocks(Some(&moi), &a, Some(&full), late, reserved),
-            Some(reset)
+            Some(reset - 6 * 3600)
         );
         assert_eq!(
             clients
@@ -2422,22 +2465,21 @@ mod tests {
         let full = snapshot("a", 75.0, reset);
         assert_eq!(
             clients.share_blocks(Some(&perso), &a, Some(&full), NOW, 0),
-            Some(reset)
+            Some(reset - 86_400)
         );
         // Famille keeps its share.
         assert_eq!(
             clients.share_blocks(Some(&famille), &a, Some(&full), NOW, 0),
             None
         );
-        // Famille's bar shows nothing used of its 25; perso, without a
-        // share, sees the account's whole quota, famille's share included.
+        // The unshared client has spent the common quota. Famille still has its 25.
         let view = |c: &Client| {
             clients
                 .client_view(c, full.clone(), "claude", NOW, 0)
                 .windows[0]
                 .remaining_percent
         };
-        assert_eq!(view(&perso), Some(25.0));
+        assert_eq!(view(&perso), Some(0.0));
         assert_eq!(view(&famille), Some(100.0));
         // In the last day of the week, famille's unused share opens to all.
         let late = NOW + 3 * 86_400 - 20 * 3600;
@@ -2452,6 +2494,84 @@ mod tests {
             clients.share_blocks(Some(&perso), &codex, Some(&full), NOW, 0),
             None
         );
+    }
+
+    #[test]
+    fn unshared_clients_see_only_spendable_points_until_release() {
+        let (_dir, clients) = clients();
+        let (guest, _) = clients.create(named("guest")).unwrap();
+        let reset = NOW + 3 * 86_400;
+        let mut quota = snapshot("a", 70.0, reset);
+        quota.windows[0].used = Some(70.0);
+        quota.windows[0].limit = Some(100.0);
+        let view = |now| {
+            clients
+                .client_view(&guest, quota.clone(), "claude", now, 0)
+                .windows
+        };
+        assert_eq!(view(NOW), quota.windows);
+        clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 25.0)].into()),
+                ..named("holder")
+            })
+            .unwrap();
+        let visible = view(NOW);
+        assert_eq!(visible[0].remaining_percent, Some(5.0));
+        assert_eq!((visible[0].used, visible[0].limit), (None, None));
+        assert_eq!(view(reset - 86_400), quota.windows);
+    }
+
+    #[test]
+    fn retry_waits_for_all_relevant_windows_in_either_order() {
+        let (_dir, clients) = clients();
+        clients
+            .create(ClientPatch {
+                shares: Some([("claude".into(), 25.0)].into()),
+                ..named("holder")
+            })
+            .unwrap();
+        let (guest, _) = clients.create(named("guest")).unwrap();
+        let account = account("a");
+        let hour = 3600;
+        for (week_left, last_seventh, wait) in
+            [(27, true, 4), (32, true, 8), (9, false, 4), (13, false, 7)]
+        {
+            let release = Release {
+                before_reset: 6 * hour,
+                last_seventh,
+            };
+            let mut quota = snapshot("a", 75.0, NOW + week_left * hour);
+            for (id, hours) in [("five-hour", 4), ("seven-day-fable", 36)] {
+                let mut window = snapshot("a", 75.0, NOW + hours * hour).windows.remove(0);
+                window.id = id.into();
+                quota.windows.push(window);
+            }
+            for _ in 0..2 {
+                let blocked = |model, at| {
+                    clients.share_blocks_for(
+                        Some(&guest),
+                        &account,
+                        Some(&quota),
+                        at,
+                        release,
+                        model,
+                    )
+                };
+                let resume = NOW + wait * hour;
+                assert_eq!(blocked("opus", NOW), Some(resume));
+                assert_eq!(blocked("opus", resume - 1), Some(resume));
+                assert_eq!(blocked("opus", resume), None);
+                let fable = if last_seventh {
+                    NOW + 12 * hour
+                } else {
+                    resume
+                };
+                assert_eq!(blocked("fable", NOW), Some(fable));
+                assert_eq!(blocked("fable", fable), None);
+                quota.windows.reverse();
+            }
+        }
     }
 
     #[test]

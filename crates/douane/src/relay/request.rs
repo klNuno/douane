@@ -488,20 +488,9 @@ pub(crate) async fn choose(
     body: &Value,
     headers: &HeaderMap,
     client: Option<&crate::clients::Client>,
-    advance_rotation: bool,
 ) -> Result<(String, Vec<AccountCredential>, Option<String>), String> {
     let hint = provider_hint(state, body, headers, client).await;
-    choose_with_owner(
-        state,
-        body,
-        headers,
-        client,
-        hint,
-        None,
-        false,
-        advance_rotation,
-    )
-    .await
+    choose_with_owner(state, body, headers, client, hint, None, false, false).await
 }
 
 /// `gemini` for a Gemini API request, the only one Antigravity accounts serve.
@@ -519,7 +508,8 @@ pub(super) async fn choose_with_owner(
     let model = body["model"]
         .as_str()
         .filter(|m| !m.is_empty())
-        .ok_or("model is required")?;
+        .ok_or("model is required")
+        .inspect_err(|reason| selection_refused(state, client, reason))?;
     let session = crate::affinity::session_key(headers, body);
     let (upstream, accounts) = state
         .candidates_with_owner(
@@ -531,7 +521,8 @@ pub(super) async fn choose_with_owner(
             gemini,
             advance_rotation,
         )
-        .await?;
+        .await
+        .inspect_err(|reason| selection_refused(state, client, reason))?;
     Ok((upstream, accounts, session))
 }
 
@@ -670,6 +661,10 @@ impl RelayRequest {
             },
             candidates,
         ))
+    }
+
+    pub fn can_retry_codex(&self) -> bool {
+        self.value["previous_response_id"].is_null() && self.value["conversation"].is_null()
     }
 
     pub async fn prepare(

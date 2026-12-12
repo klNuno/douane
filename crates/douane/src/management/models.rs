@@ -193,15 +193,12 @@ async fn list_models(
     query: &Params,
     client: Option<&crate::clients::Client>,
 ) -> Value {
-    let accounts = state.accounts.list().await;
-    let codex_accounts = state
+    let (codex_accounts, accounts): (Vec<_>, Vec<_>) = state
         .accounts
-        .enabled_subscriptions(SubscriptionProvider::Codex)
-        .await;
-    let claude_accounts = state
-        .accounts
-        .enabled_subscriptions(SubscriptionProvider::Claude)
-        .await;
+        .catalog_accounts()
+        .await
+        .into_iter()
+        .partition(|a| a.provider == SubscriptionProvider::Codex);
     let disabled = state.config.read().await.disabled_models.clone();
     let upstream = query.ids.as_deref() == Some("upstream");
     let models = state.models.read().await;
@@ -220,17 +217,12 @@ async fn list_models(
                 && match m.provider {
                     SubscriptionProvider::Antigravity => false,
                     SubscriptionProvider::Codex => codex.contains_key(&m.id),
-                    SubscriptionProvider::Claude => claude_accounts.iter().any(|account| {
-                        account.offers_model(&m.upstream_id)
-                            && client.is_none_or(|client| client.may_use(account))
-                    }),
                     _ => accounts.iter().any(|a| {
-                        a.enabled
-                            && a.provider == m.provider
+                        a.provider == m.provider
                             && a.route == m.route
+                            && a.offers_model(&m.upstream_id)
                             && client.is_none_or(|c| {
-                                c.may_use_summary(a)
-                                    && (a.models.is_empty() || a.models.contains(&m.upstream_id))
+                                c.may_use(a) && state.serves(&a.id, &m.upstream_id, a.provider)
                             })
                     }),
                 }

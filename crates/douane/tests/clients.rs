@@ -94,6 +94,19 @@ impl Instance {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
+    async fn key_for(&self, name: &str, accounts: &[&str]) -> String {
+        let (status, created) = self
+            .send(
+                reqwest::Method::POST,
+                "/admin/api/clients",
+                None,
+                Some(json!({"name":name,"access":{"all":false,"accounts":accounts}})),
+            )
+            .await;
+        assert_eq!(status, 201);
+        created["key"].as_str().unwrap().to_owned()
+    }
+
     async fn models(&self, key: Option<&str>) -> (u16, Vec<String>) {
         let (status, body) = self
             .send(reqwest::Method::GET, "/v1/models", key, None)
@@ -289,19 +302,134 @@ async fn a_client_limited_to_one_account_lists_only_its_models() {
         );
     }
     gateway.state.refresh_models().await;
-    let (_, created) = gateway
-        .send(
-            reqwest::Method::POST,
-            "/admin/api/clients",
-            None,
-            Some(json!({"name":"A only","access":{"all":false,"accounts":[ids[0]]}})),
-        )
-        .await;
-    let key = created["key"].as_str().unwrap();
+    let key = gateway.key_for("A only", &[&ids[0]]).await;
     assert_eq!(
-        gateway.models(Some(key)).await,
+        gateway.models(Some(&key)).await,
         (200, vec!["loop/a".to_owned()])
     );
+}
+
+#[tokio::test]
+async fn public_catalog_uses_the_keys_live_meta_and_copilot_listings() {
+    use axum::extract::Path;
+
+    async fn meta(Path(plan): Path<String>) -> Json<Value> {
+        Json(json!({"data":[{"id":format!("muse-{plan}")}]}))
+    }
+    async fn copilot(Path(plan): Path<String>) -> Json<Value> {
+        Json(json!({"data":[
+            {"id":plan,"policy":{"state":"enabled"},"capabilities":{"type":"chat"}}
+        ]}))
+    }
+    let api = serve(
+        Router::new()
+            .route("/{plan}/muse-code/models", get(meta))
+            .route("/{plan}/models", get(copilot)),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = instance(&directory).await;
+    let mut keys = vec![];
+    for plan in ["first", "second"] {
+        let base = format!("{}/{plan}", api.url);
+        let meta = gateway
+            .state
+            .accounts
+            .import(
+                json!({
+                    "type":"meta", "api_key":format!("key-{plan}"),
+                    "email":format!("{plan}@example.test"), "base_url":base
+                }),
+                Some(plan.into()),
+            )
+            .await
+            .unwrap();
+        let copilot = gateway
+            .state
+            .accounts
+            .import(
+                json!({
+                    "type":"copilot", "access_token":format!("gho_{plan}"), "base_url":base
+                }),
+                Some(plan.into()),
+            )
+            .await
+            .unwrap();
+        keys.push((plan, gateway.key_for(plan, &[&meta.id, &copilot.id]).await));
+    }
+    gateway.state.refresh_models().await;
+    for (plan, key) in keys {
+        assert_eq!(
+            gateway.models(Some(&key)).await,
+            (
+                200,
+                vec![format!("copilot/{plan}"), format!("meta/muse-{plan}")]
+            )
+        );
+        let (status, native) = gateway
+            .send(reqwest::Method::GET, "/muse-code/models", Some(&key), None)
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(native["data"].as_array().unwrap().len(), 1);
+        assert_eq!(native["data"][0]["id"], format!("muse-{plan}"));
+    }
+}
+
+#[tokio::test]
+async fn public_catalog_hides_a_refusal_only_for_the_affected_key() {
+    let api = serve(
+        Router::new()
+            .route(
+                "/models",
+                get(|| async {
+                    Json(json!({"data":[
+                        {"id":"shared","policy":{"state":"enabled"},"capabilities":{"type":"chat"}}
+                    ]}))
+                }),
+            )
+            .route(
+                "/chat/completions",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"code":"model_not_supported"}})),
+                    )
+                }),
+            ),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = instance(&directory).await;
+    let mut keys = vec![];
+    for plan in ["first", "second"] {
+        let account = gateway
+            .state
+            .accounts
+            .import(
+                json!({
+                    "type":"copilot","access_token":format!("gho_{plan}"),"base_url":api.url
+                }),
+                Some(plan.into()),
+            )
+            .await
+            .unwrap();
+        // A temporary pause does not change the second plan's catalog.
+        if plan == "second" {
+            gateway
+                .state
+                .accounts
+                .mark_cooldown(&account.id, 60, "fixture")
+                .await
+                .unwrap();
+        }
+        keys.push(gateway.key_for(plan, &[&account.id]).await);
+    }
+    gateway.state.refresh_models().await;
+    let expected = (200, vec!["copilot/shared".to_owned()]);
+    assert_eq!(gateway.models(Some(&keys[0])).await, expected);
+    assert_eq!(gateway.chat(Some(&keys[0]), "copilot/shared").await, 400);
+    assert_eq!(gateway.models(Some(&keys[1])).await, expected);
+    assert_eq!(gateway.models(Some(&keys[0])).await, (200, vec![]));
 }
 
 #[tokio::test]

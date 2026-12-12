@@ -29,8 +29,16 @@ pub async fn forward(
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_native = None;
     let mut last_reason = None;
-    for candidate in candidates {
+    let mut previous = None;
+    let mut candidates = candidates.into_iter();
+    while let Some(candidate) = candidates.next() {
         if request.owner.is_some() && candidate.blocked(&request.model) {
+            ledger::local_refusal(
+                &state,
+                request.client.as_ref(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "signed conversation temporarily unavailable",
+            );
             return owner_rate_limit(retry_seconds(&candidate, &request.model));
         }
         let mut account = match state.oauth.credential(&candidate.id).await {
@@ -47,13 +55,24 @@ pub async fn forward(
             Ok(upstream) => upstream,
             Err(answer) => return answer,
         };
-        let mut call = CallGuard::new(state.ledger.clone(), &account, &request.model)
-            .for_client(&state.clients, request.client.as_ref());
-        let (response, received) = match send(&state, &request, &upstream, &mut account, idle).await
-        {
+        let (mut call, receipt) = send(
+            &state,
+            &request,
+            &upstream,
+            &mut account,
+            idle,
+            previous.take(),
+        )
+        .await;
+        let (response, received) = match receipt {
             Ok(receipt) => receipt,
             Err((reason, received)) => {
+                last_status = StatusCode::BAD_GATEWAY;
+                last_native = None;
+                last_reason = None;
+                call.call.status = last_status.as_u16();
                 call.fail(reason);
+                previous = Some(call);
                 let refusal = crate::subscriptions::cooldown::Refusal::timed(
                     received,
                     10,
@@ -74,8 +93,40 @@ pub async fn forward(
             HeaderMap::new()
         };
         if last_status.is_success() {
+            // Codex can answer with an event stream without a content type.
+            let body = if upstream.codex_sse
+                || response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains("text/event-stream"))
+            {
+                let mut stream = sse_body(response.bytes_stream(), idle);
+                if upstream.codex_sse && candidates.len() > 0 && request.can_retry_codex() {
+                    let (buffered, refusal) = initial_codex_refusal(stream).await;
+                    if let Some(mut event) = refusal {
+                        observe_frame(
+                            &state,
+                            &account,
+                            &mut call,
+                            &mut event,
+                            OffsetDateTime::now_utc(),
+                        )
+                        .await;
+                        last_status = StatusCode::TOO_MANY_REQUESTS;
+                        last_native = None;
+                        last_reason = call.call.error.clone();
+                        previous = Some(call);
+                        continue;
+                    }
+                    stream = buffered;
+                }
+                SuccessBody::Stream(stream)
+            } else {
+                SuccessBody::Json(response)
+            };
             return success(
-                &state, &request, upstream, account, response, passed, call, idle,
+                &state, &request, upstream, account, body, passed, call, idle,
             )
             .await;
         }
@@ -86,12 +137,9 @@ pub async fn forward(
         {
             Attempt::Finish(answer) => return answer,
             Attempt::Retry(native, reason) => {
-                if native.is_some() {
-                    last_native = native;
-                }
-                if reason.is_some() {
-                    last_reason = reason;
-                }
+                previous = Some(call);
+                last_native = native;
+                last_reason = reason;
             }
         }
     }
@@ -112,6 +160,11 @@ pub async fn forward(
     }
 }
 
+enum SuccessBody {
+    Stream(UpstreamBody),
+    Json(reqwest::Response),
+}
+
 enum Attempt {
     Finish(Response),
     Retry(Option<Response>, Option<String>),
@@ -123,7 +176,11 @@ async fn send(
     upstream: &UpstreamRequest,
     account: &mut AccountCredential,
     idle: Duration,
-) -> Result<(reqwest::Response, OffsetDateTime), (&'static str, OffsetDateTime)> {
+    mut previous: Option<CallGuard>,
+) -> (
+    CallGuard,
+    Result<(reqwest::Response, OffsetDateTime), (&'static str, OffsetDateTime)>,
+) {
     let UpstreamRequest {
         url,
         bytes,
@@ -133,6 +190,9 @@ async fn send(
     let headers = &request.headers;
     let mut retry_auth = account.provider != SubscriptionProvider::OpenaiCompatible;
     loop {
+        let mut call = CallGuard::new(state.ledger.clone(), account, &request.model)
+            .after(previous.take())
+            .for_client(&state.clients, request.client.as_ref());
         let send = state
             .client
             .post(url)
@@ -169,11 +229,21 @@ async fn send(
                     .renew_refused(&account.id, &account.access_token)
                     .await
                 {
-                    Ok(fresh) => *account = fresh,
-                    Err(_) => break Ok((r, received)),
+                    Ok(fresh) => {
+                        call.call.status = r.status().as_u16();
+                        if let Ok(body) = read_bounded(r, 64 * 1024, idle).await
+                            && let Ok(parsed) = serde_json::from_slice(&body)
+                        {
+                            call.observe(&parsed);
+                        }
+                        call.fail("upstream authentication refused");
+                        previous = Some(call);
+                        *account = fresh;
+                    }
+                    Err(_) => break (call, Ok((r, received))),
                 }
             }
-            result => break result,
+            result => break (call, result),
         }
     }
 }
@@ -184,19 +254,14 @@ async fn success(
     request: &RelayRequest,
     upstream: UpstreamRequest,
     account: AccountCredential,
-    response: reqwest::Response,
+    body: SuccessBody,
     passed: HeaderMap,
     mut call: CallGuard,
     idle: Duration,
 ) -> Response {
     let RelayRequest { model, session, .. } = request;
     let (from, stream) = (request.from, request.stream);
-    let UpstreamRequest {
-        to,
-        codex_sse,
-        custom,
-        ..
-    } = upstream;
+    let UpstreamRequest { to, custom, .. } = upstream;
     if let Some(key) = session {
         state
             .affinity
@@ -204,36 +269,21 @@ async fn success(
             .unwrap_or_else(|e| e.into_inner())
             .bind(account.pool(), key, &account.id);
     }
-    // Codex was asked for a stream above, and its backend can answer one
-    // without a content type.
-    let is_sse = codex_sse
-        || response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("text/event-stream"));
-    if stream && is_sse {
-        let mut streamed = stream_response(
-            response,
-            from,
-            to,
-            call,
-            idle,
-            custom,
-            state.clone(),
-            account,
-        );
-        streamed.headers_mut().extend(passed);
-        return streamed;
-    }
-    let result = if is_sse {
-        collect_response(response, to, &mut call, idle, state, &account).await
-    } else {
-        match read_bounded(response, 32 * 1024 * 1024, idle).await {
+    let result = match body {
+        SuccessBody::Stream(upstream) if stream => {
+            let mut streamed =
+                stream_response(upstream, from, to, call, custom, state.clone(), account);
+            streamed.headers_mut().extend(passed);
+            return streamed;
+        }
+        SuccessBody::Stream(upstream) => {
+            collect_response(upstream, to, &mut call, state, &account).await
+        }
+        SuccessBody::Json(response) => match read_bounded(response, 32 * 1024 * 1024, idle).await {
             Ok(b) => serde_json::from_slice::<Value>(&b)
                 .map_err(|_| "upstream returned invalid JSON".into()),
             Err(e) => Err(e),
-        }
+        },
     };
     let mut result = match result {
         Ok(v) => v,
@@ -320,6 +370,9 @@ async fn refusal(
             .await
             .unwrap_or_default();
         let refusal: Option<Value> = serde_json::from_slice(&body).ok();
+        if let Some(value) = &refusal {
+            call.observe(value);
+        }
         let code = refusal
             .as_ref()
             .and_then(|v| v.pointer("/error/code"))
@@ -366,6 +419,9 @@ async fn refusal(
     let parsed = body
         .as_deref()
         .and_then(|body| serde_json::from_slice::<Value>(body).ok());
+    if let Some(value) = &parsed {
+        call.observe(value);
+    }
     let diagnostic = parsed.as_ref().and_then(crate::refusal::image_limit);
     // An Antigravity plan answers NOT_FOUND for a model it lacks
     // (the newest Claude on a trial or partner plan) while another

@@ -52,14 +52,12 @@ pub(crate) async fn read_bounded(
 
 /// Subscription telemetry can follow a completed Muse answer. Finish the client
 /// promptly, then read only the existing response for its private quota event.
-pub(super) fn meta_tail<S>(
-    mut upstream: S,
+fn meta_tail(
+    mut upstream: UpstreamBody,
     mut frames: Frames,
     state: Arc<AppState>,
     account: String,
-) where
-    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
-{
+) {
     tokio::spawn(async move {
         let _ = tokio::time::timeout(Duration::from_secs(5), async move {
             loop {
@@ -96,18 +94,16 @@ pub(super) fn meta_tail<S>(
 }
 
 pub(super) async fn collect_response(
-    response: reqwest::Response,
+    mut upstream: UpstreamBody,
     to: Dialect,
     call: &mut CallGuard,
-    idle: Duration,
     state: &Arc<AppState>,
     account: &AccountCredential,
 ) -> Result<Value, String> {
     let mut decoder = Frames::default();
-    let mut upstream = response.bytes_stream();
     let mut collected = Collected::default();
     loop {
-        let next = next_chunk(&mut upstream, idle, "upstream stream interrupted").await;
+        let next = upstream.next().await;
         let received = OffsetDateTime::now_utc();
         let eof = next.is_none();
         let events = match next {
@@ -242,6 +238,7 @@ pub(super) async fn observe_frame(
     } else {
         &*frame
     };
+    call.observe(frame);
     if let Some(failure) = classify_event(
         account.provider,
         body,
@@ -254,14 +251,71 @@ pub(super) async fn observe_frame(
         call.call.status = failure.status;
         call.fail(&refusal.reason);
         let _ = state.accounts.record_refusal(&account.id, refusal).await;
-    } else {
-        call.observe(frame);
     }
     true
 }
 
-type UpstreamBody =
-    std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>;
+pub(super) type UpstreamBody = futures_util::stream::BoxStream<'static, Result<Bytes, String>>;
+
+/// Time each upstream read once, including reads before the first event.
+pub(super) fn sse_body<S>(body: S, idle: Duration) -> UpstreamBody
+where
+    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
+{
+    futures_util::stream::unfold(body, move |mut body| async move {
+        let chunk = next_chunk(&mut body, idle, "upstream stream interrupted").await?;
+        Some((chunk, body))
+    })
+    .fuse()
+    .boxed()
+}
+
+/// Look only at the first event, before binding a session or releasing
+/// headers. Replay the original bytes to the ordinary decoder on any doubt.
+pub(super) async fn initial_codex_refusal(mut body: UpstreamBody) -> (UpstreamBody, Option<Value>) {
+    let mut chunks = Vec::new();
+    let mut decoder = Frames::default();
+    let mut size = 0;
+    let first = loop {
+        let Some(chunk) = body.next().await else {
+            break decoder.finish().ok().and_then(|v| v.into_iter().next());
+        };
+        chunks.push(chunk);
+        let Some(Ok(bytes)) = chunks.last() else {
+            break None;
+        };
+        size += bytes.len();
+        if size > 64 * 1024 {
+            break None;
+        }
+        match decoder.feed(bytes) {
+            Ok(events) if events.is_empty() => continue,
+            Ok(events) => break events.into_iter().next(),
+            Err(_) => break None,
+        }
+    };
+    let refusal = first.filter(|event| {
+        let error = event
+            .get("error")
+            .or_else(|| event.pointer("/response/error"))
+            .unwrap_or(event);
+        let status = event["status"]
+            .as_u64()
+            .or_else(|| error["status"].as_u64())
+            .or_else(|| error["code"].as_u64());
+        matches!(event["type"].as_str(), Some("error" | "response.failed"))
+            && status == Some(429)
+            && [event, &event["response"]].iter().all(|body| {
+                body["usage"].is_null()
+                    && (body["output"].is_null()
+                        || body["output"].as_array().is_some_and(Vec::is_empty))
+            })
+    });
+    (
+        futures_util::stream::iter(chunks).chain(body).boxed(),
+        refusal,
+    )
+}
 
 enum StreamFormat {
     Native,
@@ -277,13 +331,12 @@ struct StreamRelay {
     call: CallGuard,
     state: Arc<AppState>,
     account: AccountCredential,
-    idle: Duration,
 }
 
 impl StreamRelay {
     async fn next_output(&mut self) -> Result<Option<Bytes>, String> {
         while let Some(upstream) = self.upstream.as_mut() {
-            let next = next_chunk(upstream, self.idle, "upstream stream interrupted").await;
+            let next = upstream.next().await;
             let received = OffsetDateTime::now_utc();
             let (events, raw) = match next {
                 Some(chunk) => {
@@ -388,11 +441,10 @@ impl StreamRelay {
 }
 
 pub(super) fn stream_response(
-    response: reqwest::Response,
+    upstream: UpstreamBody,
     from: Dialect,
     to: Dialect,
     call: CallGuard,
-    idle: Duration,
     custom: std::collections::BTreeSet<String>,
     state: Arc<AppState>,
     account: AccountCredential,
@@ -406,13 +458,12 @@ pub(super) fn stream_response(
         _ => StreamFormat::Native,
     };
     let relay = StreamRelay {
-        upstream: Some(Box::pin(response.bytes_stream())),
+        upstream: Some(upstream),
         frames: Frames::default(),
         format,
         call,
         state,
         account,
-        idle,
     };
     let stream = futures_util::stream::unfold(relay, |mut relay| async move {
         let output = match relay.next_output().await {

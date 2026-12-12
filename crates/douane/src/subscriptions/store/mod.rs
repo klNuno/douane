@@ -142,6 +142,18 @@ impl AccountStore {
             .collect()
     }
 
+    /// Public summaries omit subscription model filters. Use the same
+    /// accounts as routing, including enabled ones on a temporary cooldown.
+    pub(crate) async fn catalog_accounts(&self) -> Vec<AccountCredential> {
+        self.accounts
+            .read()
+            .await
+            .values()
+            .filter(|account| account.enabled)
+            .cloned()
+            .collect()
+    }
+
     /// Catalog access includes enabled accounts during temporary cooldowns.
     pub(crate) async fn enabled_subscriptions(
         &self,

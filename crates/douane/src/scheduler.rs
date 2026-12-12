@@ -87,6 +87,18 @@ impl Scheduler {
         candidates: &[Candidate],
         now: i64,
     ) -> Vec<String> {
+        self.order_with_rotation(provider, strategy, candidates, now, true)
+    }
+
+    /// A pinned session and a socket check may inspect the next turn without taking it.
+    pub(crate) fn order_with_rotation(
+        &mut self,
+        provider: &str,
+        strategy: Strategy,
+        candidates: &[Candidate],
+        now: i64,
+        advance: bool,
+    ) -> Vec<String> {
         // Usage credits cost money: they serve only after every account with
         // subscription quota, in a stable order that drains one balance first.
         let mut paid: Vec<&Candidate> = candidates.iter().filter(|a| a.credits_only).collect();
@@ -101,10 +113,13 @@ impl Scheduler {
         match strategy {
             Strategy::FillFirst => {}
             Strategy::RoundRobin => {
-                let cursor = self.positions.entry(provider.to_owned()).or_default();
-                let offset = *cursor % available.len();
+                let cursor = self.positions.get(provider).copied().unwrap_or_default();
+                let offset = cursor % available.len();
                 available.rotate_left(offset);
-                *cursor = cursor.wrapping_add(1);
+                if advance {
+                    self.positions
+                        .insert(provider.to_owned(), cursor.wrapping_add(1));
+                }
             }
             Strategy::ResetFirst => available.sort_by_key(|a| reset_rank(a, now)),
             Strategy::Manual => available.sort_by_key(|a| a.rank.unwrap_or(usize::MAX)),
@@ -135,20 +150,24 @@ impl Scheduler {
                 let total: f64 = raw.iter().sum();
                 let floor = 0.2 / available.len() as f64;
                 let mut scores = HashMap::new();
-                self.credits
-                    .retain(|(p, id), _| p != provider || available.iter().any(|a| a.id == *id));
+                if advance {
+                    self.credits.retain(|(p, id), _| {
+                        p != provider || available.iter().any(|a| a.id == *id)
+                    });
+                }
                 for (account, weight) in available.iter().zip(raw) {
-                    let credit = self
-                        .credits
-                        .entry((provider.to_owned(), account.id.clone()))
-                        .or_default();
-                    *credit += match draining {
+                    let key = (provider.to_owned(), account.id.clone());
+                    let mut credit = self.credits.get(&key).copied().unwrap_or_default();
+                    credit += match draining {
                         Some(_) if available.len() == 1 => 1.0,
                         Some(id) if id == account.id => 0.9,
                         Some(_) => 0.1 / (available.len() - 1) as f64,
                         None => 0.8 * weight / total + floor,
                     };
-                    scores.insert(account.id.clone(), *credit);
+                    if advance {
+                        self.credits.insert(key, credit);
+                    }
+                    scores.insert(account.id.clone(), credit);
                 }
                 available.sort_by(|a, b| {
                     scores[&b.id]
@@ -158,7 +177,7 @@ impl Scheduler {
             }
         }
         available.sort_by_key(|a| !a.preferred);
-        if strategy == Strategy::Smart {
+        if advance && strategy == Strategy::Smart {
             if let Some(credit) = self
                 .credits
                 .get_mut(&(provider.to_owned(), available[0].id.clone()))

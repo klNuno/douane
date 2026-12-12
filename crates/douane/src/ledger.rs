@@ -1,6 +1,8 @@
 //! One SQLite writer off the async runtime; bounded history reads and bounded queue.
 
+mod history;
 use anyhow::Result;
+pub use history::History;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +18,12 @@ use tokio::sync::{mpsc, oneshot};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Call {
     pub id: String,
+    /// The first attempt's locally generated id, shared by one request.
+    #[serde(default)]
+    pub request_id: String,
+    /// This attempt was superseded by another attempt on the same request.
+    #[serde(default)]
+    pub is_retry: bool,
     pub started_at: String,
     pub provider: String,
     pub account_id: String,
@@ -82,6 +90,7 @@ enum Command {
     History(i64, i64, oneshot::Sender<Vec<QuotaSample>>),
     Prune(i64),
     List(usize, oneshot::Sender<Vec<Call>>),
+    Requests(History, oneshot::Sender<Option<history::Page>>),
     Stats(String, oneshot::Sender<ClientStats>),
     Flush(oneshot::Sender<()>),
 }
@@ -110,22 +119,48 @@ impl Ledger {
             "request database must be writable by the service user"
         );
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS subscription_calls(id TEXT PRIMARY KEY,started_at TEXT NOT NULL,provider TEXT NOT NULL,account_id TEXT NOT NULL,model TEXT NOT NULL,status INTEGER NOT NULL,latency_ms INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,error TEXT,cache_read_tokens INTEGER NOT NULL DEFAULT 0,cache_write_tokens INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS subscription_calls_time ON subscription_calls(started_at DESC); CREATE TABLE IF NOT EXISTS quota_samples(at INTEGER NOT NULL,account_id TEXT NOT NULL,window_id TEXT NOT NULL,remaining REAL NOT NULL,reset_at INTEGER); CREATE INDEX IF NOT EXISTS quota_samples_series ON quota_samples(account_id,window_id,at); CREATE INDEX IF NOT EXISTS quota_samples_time ON quota_samples(at);")?;
-        let has_client: bool = db
-            .prepare(
-                "SELECT 1 FROM pragma_table_info('subscription_calls') WHERE name='client_id'",
-            )?
-            .exists([])?;
-        if !has_client {
-            db.execute_batch("ALTER TABLE subscription_calls ADD COLUMN client_id TEXT")?;
+        for (name, definition) in [
+            ("client_id", "TEXT"),
+            ("request_id", "TEXT"),
+            ("is_retry", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !db
+                .prepare("SELECT 1 FROM pragma_table_info('subscription_calls') WHERE name=?1")?
+                .exists([name])?
+            {
+                db.execute_batch(&format!(
+                    "ALTER TABLE subscription_calls ADD COLUMN {name} {definition}"
+                ))?;
+            }
         }
-        let (requests,errors,input,output,cache_read,cache_write): (u64,u64,u64,u64,u64,u64)=db.query_row("SELECT count(*),coalesce(sum(status>=400 OR error IS NOT NULL),0),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0) FROM subscription_calls",[],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS subscription_retries ON subscription_calls(request_id) WHERE is_retry = 1",
+        )?;
+        let (requests, errors, input, output, cache_read, cache_write) = db.query_row(
+            "SELECT count(*) FILTER (WHERE NOT is_retry),
+                    count(*) FILTER (WHERE NOT is_retry AND (status>=400 OR error IS NOT NULL)),
+                    coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),
+                    coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0)
+             FROM subscription_calls",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
         let (tx, mut rx) = mpsc::channel(1024);
         let mut db = db;
         std::thread::Builder::new().name("douane-ledger".into()).spawn(move || {
             while let Some(command)=rx.blocking_recv() {
                 match command {
                     Command::Record(c) => {
-                        if let Err(e)=db.execute("INSERT INTO subscription_calls(id,started_at,provider,account_id,model,status,latency_ms,input_tokens,output_tokens,error,cache_read_tokens,cache_write_tokens,client_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![c.id,c.started_at,c.provider,c.account_id,c.model,c.status,c.latency_ms,c.input_tokens,c.output_tokens,c.error,c.cache_read_tokens,c.cache_write_tokens,c.client_id]) { tracing::warn!(error=%e,"could not persist request metadata"); }
+                        if let Err(e)=db.execute("INSERT INTO subscription_calls(id,started_at,provider,account_id,model,status,latency_ms,input_tokens,output_tokens,error,cache_read_tokens,cache_write_tokens,client_id,request_id,is_retry) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![c.id,c.started_at,c.provider,c.account_id,c.model,c.status,c.latency_ms,c.input_tokens,c.output_tokens,c.error,c.cache_read_tokens,c.cache_write_tokens,c.client_id,c.request_id,c.is_retry]) { tracing::warn!(error=%e,"could not persist request metadata"); }
                     },
                     Command::Samples(samples) => {
                         if let Err(e)=insert_samples(&mut db,&samples) { tracing::warn!(error=%e,"could not persist quota samples"); }
@@ -138,10 +173,13 @@ impl Ledger {
                     },
                     Command::List(limit,reply) => {
                         let rows=(|| -> rusqlite::Result<Vec<Call>> {
-                            let mut stmt=db.prepare("SELECT id,started_at,provider,account_id,model,status,latency_ms,input_tokens,output_tokens,error,cache_read_tokens,cache_write_tokens,client_id FROM subscription_calls ORDER BY started_at DESC LIMIT ?1")?;
-                            stmt.query_map([limit as u64],|r| Ok(Call{id:r.get(0)?,started_at:r.get(1)?,provider:r.get(2)?,account_id:r.get(3)?,model:r.get(4)?,status:r.get(5)?,latency_ms:r.get(6)?,input_tokens:r.get(7)?,output_tokens:r.get(8)?,error:r.get(9)?,cache_read_tokens:r.get(10)?,cache_write_tokens:r.get(11)?,client_id:r.get(12)?}))?.collect()
+                            let mut stmt=db.prepare("SELECT * FROM subscription_calls ORDER BY started_at DESC,rowid DESC LIMIT ?1")?;
+                            stmt.query_map([limit as u64],history::call)?.collect()
                         })().unwrap_or_default();
                         let _=reply.send(rows);
+                    },
+                    Command::Requests(query,reply) => {
+                        let _=reply.send(history::page(&db, query).ok());
                     },
                     Command::Stats(since,reply) => {
                         let _=reply.send(client_stats(&db,&since).unwrap_or_default());
@@ -163,12 +201,16 @@ impl Ledger {
             started: Instant::now(),
         }))
     }
-    pub fn record(&self, c: Call) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        self.errors.fetch_add(
-            u64::from(c.status >= 400 || c.error.is_some()),
-            Ordering::Relaxed,
-        );
+    pub fn record(&self, mut c: Call) {
+        if c.request_id.is_empty() {
+            c.request_id.clone_from(&c.id);
+        }
+        if !c.is_retry {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            if c.status >= 400 || c.error.is_some() {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.input_tokens
             .fetch_add(c.input_tokens, Ordering::Relaxed);
         self.output_tokens
@@ -277,7 +319,12 @@ fn quota_history(db: &Connection, from: i64, to: i64) -> rusqlite::Result<Vec<Qu
 
 fn client_stats(db: &Connection, since: &str) -> rusqlite::Result<ClientStats> {
     let mut totals = db.prepare(
-        "SELECT coalesce(client_id,''),provider,model,count(*),coalesce(sum(status>=400 OR error IS NOT NULL),0),         coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),         coalesce(sum(cache_write_tokens),0),coalesce(sum(latency_ms),0),max(started_at)          FROM subscription_calls WHERE started_at>=?1 GROUP BY 1,2,3 ORDER BY 1,2,3",
+        "SELECT coalesce(client_id,''),provider,model,
+                count(*) FILTER (WHERE NOT is_retry),
+                count(*) FILTER (WHERE NOT is_retry AND (status>=400 OR error IS NOT NULL)),
+                sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),
+                sum(cache_write_tokens),sum(latency_ms),max(started_at)
+         FROM subscription_calls WHERE started_at>=?1 GROUP BY 1,2,3 ORDER BY 1,2,3",
     )?;
     let totals = totals
         .query_map([since], |r| {
@@ -297,7 +344,9 @@ fn client_stats(db: &Connection, since: &str) -> rusqlite::Result<ClientStats> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut hours = db.prepare(
-        "SELECT coalesce(client_id,''),substr(started_at,1,13),count(*),         coalesce(sum(input_tokens+output_tokens),0)          FROM subscription_calls WHERE started_at>=?1 GROUP BY 1,2 ORDER BY 2,1",
+        "SELECT coalesce(client_id,''),substr(started_at,1,13),
+                count(*) FILTER (WHERE NOT is_retry),sum(input_tokens+output_tokens)
+         FROM subscription_calls WHERE started_at>=?1 GROUP BY 1,2 ORDER BY 2,1",
     )?;
     let hours = hours
         .query_map([since], |r| {
@@ -330,6 +379,58 @@ mod tests {
             cache_read_tokens: 800,
             client_id: client.map(Into::into),
             ..Call::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_calls_remain_independent_final_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.sqlite");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE subscription_calls(id TEXT PRIMARY KEY,started_at TEXT,provider TEXT,
+             account_id TEXT,model TEXT,status INTEGER,latency_ms INTEGER,input_tokens INTEGER,
+             output_tokens INTEGER,error TEXT,cache_read_tokens INTEGER,cache_write_tokens INTEGER);
+             INSERT INTO subscription_calls VALUES ('old','2026-10-21T08:10:00Z','claude','a',
+             'opus',429,10,0,0,'quota',0,0);",
+            )
+            .unwrap();
+        let ledger = Ledger::open(&path).unwrap();
+        let old = &ledger.calls(1).await[0];
+        assert_eq!(old.request_id, old.id);
+        assert!(!old.is_retry);
+        assert_eq!(ledger.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(ledger.errors.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_keep_usage_but_only_final_outcomes_count_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.sqlite");
+        let ledger = Ledger::open(&path).unwrap();
+        let row = |id, status| call(id, "2026-10-21T08:10:00Z", Some("test"), "opus", status);
+        ledger.record(Call {
+            is_retry: true,
+            ..row("1", 429)
+        });
+        ledger.record(Call {
+            request_id: "1".into(),
+            ..row("2", 200)
+        });
+        ledger.record(row("3", 503));
+        ledger.flush().await;
+        for ledger in [ledger, Ledger::open(&path).unwrap()] {
+            assert_eq!(ledger.requests.load(Ordering::Relaxed), 2);
+            assert_eq!(ledger.errors.load(Ordering::Relaxed), 1);
+            assert_eq!(ledger.input_tokens.load(Ordering::Relaxed), 3000);
+            let stats = ledger.client_stats(String::new()).await;
+            let total = &stats.totals[0];
+            assert_eq!(
+                (total.calls, total.errors, total.cache_read_tokens),
+                (2, 1, 2400)
+            );
+            assert_eq!((stats.hours[0].calls, stats.hours[0].tokens), (2, 3150));
         }
     }
 
