@@ -2,30 +2,30 @@
   "schema": 1,
   "id": "douane",
   "name": "Douane",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Local gateway for AI coding subscriptions: pools Claude, Codex, Grok, Copilot and API key accounts behind one OpenAI and Anthropic compatible endpoint, with quota tracking and a dashboard.",
   "homepage": "https://github.com/klNuno/douane",
   "executable": "douane",
   "artifacts": {
     "win32-x64": {
-      "url": "https://github.com/klNuno/douane/releases/download/v0.3.2/douane-windows-x64.exe",
-      "sha256": "fc3c4fefc919604dc46f7ede92cdd71480d2967cf161307bf98a4f66916c91a3"
+      "url": "https://github.com/klNuno/douane/releases/download/v0.4.0/douane-windows-x64.exe",
+      "sha256": "0860aa95556c982b41f80ba76ef1f41e7ab8e3c0a3d256f296117ff8cae7b7c9"
     },
     "darwin-arm64": {
-      "url": "https://github.com/klNuno/douane/releases/download/v0.3.2/douane-macos-arm64",
-      "sha256": "b95dba94aed2c73c85df031812984bf4be8f104b49f25938b5b018491bfedbc9"
+      "url": "https://github.com/klNuno/douane/releases/download/v0.4.0/douane-macos-arm64",
+      "sha256": "c9cf78e06b2f22471f6af65c371b405fd1fb2d70b815d371c20b2041244693a4"
     },
     "darwin-x64": {
-      "url": "https://github.com/klNuno/douane/releases/download/v0.3.2/douane-macos-x64",
-      "sha256": "1751d84f4c9791a47844016c8105f3784fd53182d6b0cadedcc06a93cf37c13f"
+      "url": "https://github.com/klNuno/douane/releases/download/v0.4.0/douane-macos-x64",
+      "sha256": "017d625fe109b6c350ad39ce367ccaa02fa949b3c800266ba918955c616a2447"
     },
     "linux-x64": {
-      "url": "https://github.com/klNuno/douane/releases/download/v0.3.2/douane-linux-x64",
-      "sha256": "39c5d6ac7dbf90e5ef64d3251abd971d44ac182ac9504c1b0ae31765740fafd7"
+      "url": "https://github.com/klNuno/douane/releases/download/v0.4.0/douane-linux-x64",
+      "sha256": "b2cdf0a922e9fb568fa79585d8f6822a3b656624df2bc97a24d4a35380535a2a"
     },
     "linux-arm64": {
-      "url": "https://github.com/klNuno/douane/releases/download/v0.3.2/douane-linux-arm64",
-      "sha256": "8a19199bf63f743cc5d273ef5f28ac9a297a510d7c3c276919e67d4d2a720342"
+      "url": "https://github.com/klNuno/douane/releases/download/v0.4.0/douane-linux-arm64",
+      "sha256": "a7f139e3cc0aef6c123f62f53bd6b05bdf32e5532b5f4a7f8de3671df928b44e"
     }
   },
   "provides": {
