@@ -821,12 +821,33 @@ pub(crate) fn codex_header_budgets(
                 .or_else(|| {
                     number("reset-after-seconds").map(|delay| deadline(base, delay.ceil() as u64))
                 });
-            let window = number("window-minutes")
-                .filter(|minutes| *minutes > 0.0)
+            let minutes = number("window-minutes").filter(|minutes| *minutes > 0.0);
+            if codex_placeholder(used, minutes, reset, base) {
+                return None;
+            }
+            let window = minutes
                 .map(|m| duration_window(m * 60.0))
                 .unwrap_or_else(|| default.into());
             Some((window, used, reset))
         })
+}
+
+/// Codex fills an unused bucket with 0 % used and a reset that is already
+/// due, often with no window length (a Pro plan's empty secondary bucket).
+/// Reading it would show a full window, under the default id when the length
+/// is missing, and hide the real one. An untouched real window names a future
+/// reset, or at least its length.
+pub(crate) fn codex_placeholder(
+    used: f64,
+    window: Option<f64>,
+    reset: Option<OffsetDateTime>,
+    observed: OffsetDateTime,
+) -> bool {
+    used <= 0.0
+        && match reset {
+            Some(at) => at <= observed,
+            None => window.is_none(),
+        }
 }
 
 pub(crate) fn duration_window(seconds: f64) -> String {
