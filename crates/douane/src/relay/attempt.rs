@@ -20,6 +20,20 @@ pub async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Past a stopping douane's grace period the request ends here; its
+    // calls record why as they drop.
+    tokio::select! {
+        answer = relay_request(state.clone(), uri, headers, body) => answer,
+        () = state.stopped() => error(StatusCode::SERVICE_UNAVAILABLE, super::STOPPED),
+    }
+}
+
+async fn relay_request(
+    state: Arc<AppState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let (request, candidates) = match RelayRequest::parse(&state, uri.path(), headers, body).await {
         Ok(request) => request,
         Err(answer) => return answer,
@@ -30,6 +44,7 @@ pub async fn forward(
     let mut last_native = None;
     let mut last_reason = None;
     let mut previous = None;
+    let mut tried = Vec::new();
     let mut candidates = candidates.into_iter();
     while let Some(candidate) = candidates.next() {
         if request.owner.is_some() && candidate.blocked(&request.model) {
@@ -55,6 +70,7 @@ pub async fn forward(
             Ok(upstream) => upstream,
             Err(answer) => return answer,
         };
+        tried.push(account.id.clone());
         let (mut call, receipt) = send(
             &state,
             &request,
@@ -143,21 +159,44 @@ pub async fn forward(
             }
         }
     }
-    if let Some(refusal) = last_native {
-        return refusal;
-    }
-    match last_reason {
-        Some(reason) => error(
+    let mut answer = match (last_native, last_reason) {
+        (Some(refusal), _) => refusal,
+        (None, Some(reason)) => error(
             last_status,
             &format!(
                 "all accounts for this provider are unavailable; last upstream refusal: {reason}"
             ),
         ),
-        None => error(
+        (None, None) => error(
             last_status,
             "all accounts for this provider are unavailable; check their quotas and connection status",
         ),
+    };
+    // A native refusal describes only the last account. Another account
+    // tried for this request can be available sooner.
+    if (tried.len() > 1 || !answer.headers().contains_key(header::RETRY_AFTER))
+        && let Some(until) = first_retry(&state, &tried, &request.model).await
+    {
+        super::wait_until(&mut answer, until, false);
     }
+    answer
+}
+
+/// When douane will ask one of the accounts it just tried again: the
+/// earliest cooldown they now hold for `model`. A provider that refuses
+/// without naming a wait still gets its client the real one.
+async fn first_retry(state: &AppState, tried: &[String], model: &str) -> Option<OffsetDateTime> {
+    let now = OffsetDateTime::now_utc();
+    let mut first: Option<OffsetDateTime> = None;
+    for id in tried {
+        let until = state.accounts.get(id).await?.retry_at(model)?;
+        if until <= now {
+            // That account is free again at once: no wait to name.
+            return None;
+        }
+        first = Some(first.map_or(until, |first| first.min(until)));
+    }
+    first
 }
 
 enum SuccessBody {
@@ -261,7 +300,12 @@ async fn success(
 ) -> Response {
     let RelayRequest { model, session, .. } = request;
     let (from, stream) = (request.from, request.stream);
-    let UpstreamRequest { to, custom, .. } = upstream;
+    let UpstreamRequest {
+        to,
+        custom,
+        mistral_chat,
+        ..
+    } = upstream;
     if let Some(key) = session {
         state
             .affinity
@@ -271,8 +315,16 @@ async fn success(
     }
     let result = match body {
         SuccessBody::Stream(upstream) if stream => {
-            let mut streamed =
-                stream_response(upstream, from, to, call, custom, state.clone(), account);
+            let mut streamed = stream_response(
+                upstream,
+                from,
+                to,
+                mistral_chat,
+                call,
+                custom,
+                state.clone(),
+                account,
+            );
             streamed.headers_mut().extend(passed);
             return streamed;
         }
@@ -339,6 +391,9 @@ async fn success(
     };
     if from == Dialect::Gemini {
         result = unwrap_gemini(result);
+    }
+    if mistral_chat {
+        mistral_chat_answer(&mut result);
     }
     call.complete = true;
     state.accounts.clear_error_for(&account).await;

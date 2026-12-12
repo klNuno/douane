@@ -13,7 +13,7 @@ pub(crate) fn selection_refused(
         "model is required" => "model is required",
         "unknown provider" => "unknown provider",
         crate::state::ANTIGRAVITY_GEMINI_ONLY => crate::state::ANTIGRAVITY_GEMINI_ONLY,
-        _ if status == StatusCode::TOO_MANY_REQUESTS => "client share exhausted",
+        _ if message.starts_with(crate::clients::SHARE_USED_UP) => "client share exhausted",
         _ => "no available subscription for this model",
     };
     local_refusal(state, client, status, cause);
@@ -163,8 +163,11 @@ impl Drop for CallGuard {
     fn drop(&mut self) {
         self.ledger.in_flight.fetch_sub(1, Ordering::Relaxed);
         if !self.complete {
-            self.call.error =
-                Some("client disconnected or upstream response was interrupted".into());
+            self.call.error = Some(if self.ledger.stopping.load(Ordering::Relaxed) {
+                super::STOPPED.into()
+            } else {
+                "client disconnected or upstream response was interrupted".into()
+            });
         }
         self.call.latency_ms = self.start.elapsed().as_millis() as u64;
         if let Some((clients, ticket)) = &self.clients {

@@ -129,6 +129,19 @@ impl QuotaSnapshot {
         })
     }
 
+    /// When every empty subscription-wide window has reset: `now` when none
+    /// is empty, `None` when one has no known reset.
+    pub fn exhausted_until(&self, now: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
+        let mut until = now;
+        for window in self.windows.iter().filter(|window| {
+            is_global(&window.id) && window.remaining_percent.is_some_and(|left| left <= 0.0)
+        }) {
+            let reset = parse_timestamp(window.reset_at.as_deref()?)?;
+            until = until.max(reset);
+        }
+        Some(until)
+    }
+
     /// Requests would be paid from credits rather than the subscription.
     pub fn credits_only(&self, now: time::OffsetDateTime) -> bool {
         self.window_exhausted(now) && self.usable_credits()

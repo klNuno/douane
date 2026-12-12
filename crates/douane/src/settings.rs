@@ -25,6 +25,11 @@ pub struct Server {
     pub database: PathBuf,
     /// Optional management token, loaded from this environment variable.
     pub management_token_env: Option<String>,
+    /// Seconds a stopping douane (SIGTERM, Ctrl-C) keeps serving the
+    /// requests and streams already running before it ends them. Keep it
+    /// below the supervisor's kill delay: Docker kills after 10 s unless
+    /// told otherwise (`compose.yaml` allows 35 s), systemd after 90 s.
+    pub shutdown_grace_seconds: u64,
     /// Tests point Codex token renewal at a loopback; never read from a file.
     #[doc(hidden)]
     #[serde(skip)]
@@ -119,6 +124,7 @@ impl Default for Server {
             auth_dir: "auth".into(),
             database: "douane.sqlite".into(),
             management_token_env: None,
+            shutdown_grace_seconds: 25,
             codex_token_url: None,
         }
     }

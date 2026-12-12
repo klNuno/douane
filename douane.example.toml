@@ -4,6 +4,9 @@ listen = "127.0.0.1:8787"
 auth_dir = "auth"
 database = "douane.sqlite"
 # management_token_env = "DOUANE_MANAGEMENT_TOKEN"
+# Seconds a stopping douane (SIGTERM, Ctrl-C) keeps serving the requests
+# already running before it ends them. Keep it below the supervisor's kill delay.
+shutdown_grace_seconds = 25
 
 [settings]
 strategy = "smart"
