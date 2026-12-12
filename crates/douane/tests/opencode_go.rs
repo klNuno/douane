@@ -1025,3 +1025,107 @@ async fn the_last_refusal_does_not_hide_an_earlier_reset() {
         assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 }
+
+/// A free model keeps answering once the paid allowance is spent, spends
+/// nothing of the shares, and a limit it hits is its own.
+#[tokio::test]
+async fn free_models_outlast_the_spent_allowance_and_spend_no_share() {
+    let server = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let model = body["model"].as_str().unwrap_or_default().to_owned();
+            let wait = match model.as_str() {
+                "spent" => "86400",
+                "limited-free" => "600",
+                _ => {
+                    return Json(json!({"id":"c1","object":"chat.completion","model":model,
+                        "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":2}}))
+                    .into_response();
+                }
+            };
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", wait)],
+                Json(json!({"error":{"type":"SubscriptionUsageLimitError"}})),
+            )
+                .into_response()
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.server.auth_dir = directory.path().join("accounts");
+    config.server.database = directory.path().join("calls.sqlite");
+    let state = AppState::new(config, None).unwrap();
+    let go = state
+        .accounts
+        .import(
+            json!({"provider":"opencode_go","access_token":"synthetic","base_url":server.url}),
+            None,
+        )
+        .await
+        .unwrap();
+    let account = state.accounts.get(&go.id).await.unwrap();
+    state
+        .clients
+        .create(douane::clients::ClientPatch {
+            name: Some("reserved".into()),
+            shares: Some([("opencode_go".into(), 30.0)].into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (client, key) = state
+        .clients
+        .create(douane::clients::ClientPatch {
+            name: Some("regular".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let gateway = serve(douane::router(state.clone())).await;
+    let http = reqwest::Client::new();
+    let send = |model: &str| {
+        http.post(format!("{}/v1/chat/completions", gateway.url))
+            .bearer_auth(&key)
+            .json(&json!({"model":format!("opencode_go/{model}"),"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+    };
+    let weekly = |used: i64| {
+        serde_json::from_value::<douane::subscriptions::QuotaSnapshot>(json!({
+            "account_id":go.id,"provider":"opencode_go","updated_at":"2026-12-12T00:00:00Z",
+            "windows":[{"id":"weekly","label":"Weekly","remaining_percent":100-used,
+                "reset_at":"2099-01-08T00:00:00Z","used":used,"limit":100}]}))
+        .unwrap()
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    state.clients.observe(&weekly(68), now);
+    assert_eq!(send("glm-5.3-flash").await.unwrap().status(), 200);
+    state.clients.observe(&weekly(69), now);
+    let paid_open = || {
+        state
+            .clients
+            .share_blocks_for(
+                Some(&client),
+                &account,
+                Some(&weekly(69)),
+                now,
+                0,
+                "glm-5.3-flash",
+            )
+            .is_none()
+    };
+    assert!(paid_open());
+    assert_eq!(send("longcat-2.5-free").await.unwrap().status(), 200);
+    assert!(paid_open(), "a free call spends none of the shares");
+
+    for (model, status) in [
+        ("spent", 429),
+        ("longcat-2.5-free", 200),
+        ("limited-free", 429),
+        ("limited-free", 429),
+        ("longcat-2.5-free", 200),
+        ("glm-5.3-flash", 429),
+    ] {
+        assert_eq!(send(model).await.unwrap().status(), status, "{model}");
+    }
+}
