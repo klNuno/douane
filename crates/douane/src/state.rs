@@ -1251,4 +1251,101 @@ mod tests {
             .insert("antigravity/synthetic".into());
         assert_eq!(pick().await.err().unwrap(), "model is disabled");
     }
+
+    #[tokio::test]
+    async fn opencode_go_free_models_outlast_a_spent_allowance() {
+        use crate::subscriptions::cooldown::{QuotaScope, Refusal, Transport, classify_http};
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("auth");
+        config.server.database = directory.path().join("requests.sqlite");
+        let state = AppState::new(config, None).unwrap();
+        let go = state
+            .accounts
+            .import(json!({"type":"opencode_go","api_key":"synthetic-go"}), None)
+            .await
+            .unwrap();
+        // The weekly allowance is spent: a 429 carrying its retry-after, the
+        // weekly window at zero, and a reserve on top.
+        let now = time::OffsetDateTime::now_utc();
+        let reset = crate::subscriptions::timestamp(now + time::Duration::days(3));
+        state
+            .accounts
+            .record_refusal(
+                &go.id,
+                Refusal::timed(
+                    now,
+                    3 * 86_400,
+                    "upstream rate limit reached",
+                    QuotaScope::Global,
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+        let bucket = reset.clone();
+        state
+            .accounts
+            .modify(&go.id, move |account| {
+                account.quota.exhaustion = vec![crate::subscriptions::Exhaustion {
+                    scope: QuotaScope::Global,
+                    reset_at: Some(bucket),
+                }];
+            })
+            .await
+            .unwrap();
+        let mut snapshot = weekly(&go.id, &reset);
+        snapshot.provider = SubscriptionProvider::OpencodeGo;
+        snapshot.windows[0].remaining_percent = Some(0.0);
+        snapshot.windows[0].used = Some(100.0);
+        state.quotas.insert_for_test(snapshot).await;
+        state
+            .accounts
+            .update(&go.id, None, None, Some(Some(10.0)), None)
+            .await
+            .unwrap();
+        let pick = |model: &'static str| state.candidates(model, None, None);
+        assert_eq!(
+            pick("opencode_go/muse-ember-1.1-free").await.unwrap().1[0].id,
+            go.id
+        );
+        assert!(pick("opencode_go/deepseek-v4.1-flash").await.is_err());
+
+        // A free model's own limit is that model's alone.
+        let refusal = classify_http(
+            SubscriptionProvider::OpencodeGo,
+            "muse-ember-1.1-free",
+            429,
+            &[("retry-after".parse().unwrap(), "600".parse().unwrap())]
+                .into_iter()
+                .collect(),
+            None,
+            None,
+            now,
+            Transport::Http,
+        )
+        .unwrap();
+        assert_eq!(
+            refusal.scope,
+            QuotaScope::Model("muse-ember-1.1-free".into())
+        );
+        state
+            .accounts
+            .record_refusal(&go.id, refusal)
+            .await
+            .unwrap();
+        assert!(pick("opencode_go/muse-ember-1.1-free").await.is_err());
+        assert_eq!(
+            pick("opencode_go/longcat-2.5-free").await.unwrap().1[0].id,
+            go.id
+        );
+
+        // A refused login still keeps every model out.
+        state
+            .accounts
+            .cooldown(&go.id, 300, "authentication needs reconnecting")
+            .await
+            .unwrap();
+        assert!(pick("opencode_go/longcat-2.5-free").await.is_err());
+    }
 }

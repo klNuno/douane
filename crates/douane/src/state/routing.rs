@@ -438,7 +438,7 @@ impl Eligibility<'_> {
             }
             match self.evaluate(&account, owner.is_some()).await {
                 Ok(candidate) => {
-                    let pool = if owner.is_none() && account.resting_at(self.now) {
+                    let pool = if owner.is_none() && account.resting_for(self.model, self.now) {
                         &mut resting
                     } else {
                         &mut available
@@ -514,6 +514,9 @@ impl Eligibility<'_> {
         }
         let mut lifted = account.limits_lift_at(self.model, self.now)?;
         let quota = self.state.quotas.for_account(account).await;
+        if account.unmetered(self.model) {
+            return Some(lifted);
+        }
         let use_snapshot_exhaustion = account.provider != SubscriptionProvider::Codex
             || account.quota.last_observation_at.is_none();
         if let Some(quota) = &quota
@@ -535,14 +538,17 @@ impl Eligibility<'_> {
     }
 
     fn offers(&self, account: &AccountCredential, owner: Option<&str>) -> bool {
-        let status = account.status_at(self.now);
         if let Some(owner) = owner {
             return account.id == owner
                 && account.offers_model(self.model)
-                && matches!(status, "ready" | "error" | "cooldown" | "exhausted");
+                && matches!(
+                    account.status_at(self.now),
+                    "ready" | "error" | "cooldown" | "exhausted"
+                );
         }
         account.serves_at(self.model, self.now)
-            && (matches!(status, "ready" | "error") || account.resting_at(self.now))
+            && (matches!(account.status_for(self.model, self.now), "ready" | "error")
+                || account.resting_for(self.model, self.now))
     }
 
     async fn evaluate(
@@ -567,6 +573,10 @@ impl Eligibility<'_> {
             return Err(Unavailable);
         }
         let quota = self.state.quotas.for_account(account).await;
+        // An unmetered model spends no window, reserve or client share.
+        if account.unmetered(self.model) {
+            return Ok(self.rank(account, quota.as_ref()));
+        }
         // Observed Codex windows use the exhaustion checked in `offers`.
         // A successful response can report zero before credits are known.
         let use_snapshot_exhaustion = account.provider != SubscriptionProvider::Codex

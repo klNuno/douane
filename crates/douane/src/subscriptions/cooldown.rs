@@ -36,6 +36,18 @@ pub(crate) struct ScopedCooldown {
     pub retry_after: bool,
 }
 
+/// OpenCode Go meters only its paid models: once their shared allowance is
+/// spent, its `-free` models keep answering.
+pub(crate) fn unmetered(provider: SubscriptionProvider, model: &str) -> bool {
+    provider == SubscriptionProvider::OpencodeGo && model.ends_with("-free")
+}
+
+/// A limit an unmetered model hits is that model's own: the allowance it
+/// does not spend stays open to the paid models.
+fn unmetered_scope(provider: SubscriptionProvider, model: &str) -> Option<QuotaScope> {
+    unmetered(provider, model).then(|| QuotaScope::Model(model.to_owned()))
+}
+
 pub(crate) fn claude_scope(
     provider: SubscriptionProvider,
     model: &str,
@@ -534,6 +546,7 @@ pub(crate) fn classify_http(
     let (scope, window, reset) = if status == 429 {
         let scope = claude_scope(provider, model, headers)
             .or_else(|| google.and_then(|r| r.scope.clone()))
+            .or_else(|| unmetered_scope(provider, model))
             .unwrap_or(QuotaScope::Global);
         let (window, reset) = match provider {
             SubscriptionProvider::Claude => claude_budget(headers, &scope),
@@ -609,7 +622,14 @@ pub(crate) fn classify_event(
             .map(|s| deadline(received, s)),
         ..Timing::default()
     };
-    let scope = google.and_then(|r| r.scope).unwrap_or(QuotaScope::Global);
+    let scope = google
+        .and_then(|r| r.scope)
+        .or_else(|| {
+            matches!(kind, RefusalKind::Quota | RefusalKind::RateLimit)
+                .then(|| unmetered_scope(provider, model))
+                .flatten()
+        })
+        .unwrap_or(QuotaScope::Global);
     let refusal = build_refusal(kind, transport, scope, received, timing);
     let diagnostic = match code {
         Some((code, _)) => format!("{} ({code})", refusal.reason),

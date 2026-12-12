@@ -136,8 +136,10 @@ impl AccountStore {
             .await
             .into_iter()
             .filter(|account| {
-                matches!(account.status_at(now), "ready" | "error")
-                    && model.is_none_or(|model| account.serves_at(model, now))
+                matches!(
+                    account.status_for(model.unwrap_or(""), now),
+                    "ready" | "error"
+                ) && model.is_none_or(|model| account.serves_at(model, now))
             })
             .collect()
     }
