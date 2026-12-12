@@ -1,5 +1,7 @@
 use super::*;
-use crate::subscriptions::cooldown::{QuotaScope, Refusal, ScopedCooldown, safe_reason};
+use crate::subscriptions::cooldown::{
+    QuotaScope, Refusal, RefusalKind, ScopedCooldown, safe_reason,
+};
 use time::OffsetDateTime;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -489,29 +491,50 @@ impl AccountCredential {
                 .any(|refusal| refusal.scope != QuotaScope::Global && refusal.scope.applies(model))
     }
 
+    /// Whether `model` spends none of this account's metered allowance.
+    pub(crate) fn unmetered(&self, model: &str) -> bool {
+        crate::subscriptions::cooldown::unmetered(self.provider, model)
+    }
+
+    /// The active refusals that keep `model` out. A spent allowance (an
+    /// account-wide quota or rate refusal) leaves unmetered models open.
+    fn refusals_for<'a>(
+        &'a self,
+        model: &'a str,
+        now: OffsetDateTime,
+    ) -> impl Iterator<Item = &'a Refusal> {
+        let unmetered = self.unmetered(model);
+        self.quota.active_refusals(now).filter(move |refusal| {
+            refusal.scope.applies(model)
+                && !(unmetered
+                    && refusal.scope == QuotaScope::Global
+                    && matches!(refusal.kind, RefusalKind::Quota | RefusalKind::RateLimit))
+        })
+    }
+
+    /// The exhausted buckets that keep `model` out, active or not.
+    fn exhaustion_for<'a>(&'a self, model: &'a str) -> impl Iterator<Item = &'a Exhaustion> {
+        let unmetered = self.unmetered(model);
+        self.quota.exhaustion.iter().filter(move |bucket| {
+            bucket.scope.applies(model) && !(unmetered && bucket.scope == QuotaScope::Global)
+        })
+    }
+
     pub(crate) fn blocked(&self, model: &str) -> bool {
         let now = OffsetDateTime::now_utc();
-        self.quota
-            .exhaustion
-            .iter()
-            .any(|bucket| bucket.active(now) && bucket.scope.applies(model))
-            || self
-                .quota
-                .active_refusals(now)
-                .any(|refusal| refusal.scope.applies(model))
+        self.exhaustion_for(model).any(|bucket| bucket.active(now))
+            || self.refusals_for(model, now).next().is_some()
     }
 
     /// A replay owner receives the latest applicable deadline locally.
     pub(crate) fn retry_at(&self, model: &str) -> Option<OffsetDateTime> {
         let now = OffsetDateTime::now_utc();
-        self.quota
-            .active_refusals(now)
-            .filter(|refusal| refusal.scope.applies(model))
+        self.refusals_for(model, now)
             .filter_map(|refusal| parse_timestamp(&refusal.retry_at))
-            .chain(
-                self.exhaustion_deadlines(now)
-                    .filter_map(|(scope, deadline)| scope.applies(model).then_some(deadline)),
-            )
+            .chain(self.exhaustion_for(model).filter_map(|bucket| {
+                let reset = parse_timestamp(bucket.reset_at.as_deref()?)?;
+                (reset > now).then_some(reset)
+            }))
             .max()
     }
 
@@ -525,23 +548,16 @@ impl AccountCredential {
         model: &str,
         now: OffsetDateTime,
     ) -> Option<OffsetDateTime> {
-        use crate::subscriptions::cooldown::RefusalKind;
         let mut lifted = now;
-        for refusal in self
-            .quota
-            .active_refusals(now)
-            .filter(|refusal| refusal.scope.applies(model))
-        {
+        for refusal in self.refusals_for(model, now) {
             if matches!(refusal.kind, RefusalKind::Auth | RefusalKind::Billing) {
                 return None;
             }
             lifted = lifted.max(parse_timestamp(&refusal.retry_at)?);
         }
         for bucket in self
-            .quota
-            .exhaustion
-            .iter()
-            .filter(|bucket| bucket.active(now) && bucket.scope.applies(model))
+            .exhaustion_for(model)
+            .filter(|bucket| bucket.active(now))
         {
             lifted = lifted.max(parse_timestamp(bucket.reset_at.as_deref()?)?);
         }
@@ -563,27 +579,35 @@ impl AccountCredential {
     }
 
     pub(crate) fn resting_at(&self, now: OffsetDateTime) -> bool {
-        self.status_at(now) == "cooldown"
+        self.resting_for("", now)
+    }
+
+    /// Whether the account only waits out retryable account-wide refusals,
+    /// as far as `model` is concerned.
+    pub(crate) fn resting_for(&self, model: &str, now: OffsetDateTime) -> bool {
+        self.status_for(model, now) == "cooldown"
             && self
-                .quota
-                .active_refusals(now)
+                .refusals_for(model, now)
                 .filter(|refusal| refusal.scope == QuotaScope::Global)
                 .all(|refusal| refusal.retryable_at(now))
     }
 
     pub(crate) fn status_at(&self, now: OffsetDateTime) -> &'static str {
+        self.status_for("", now)
+    }
+
+    /// The account's status for a request of `model`: an unmetered model
+    /// ignores a spent allowance. An empty model names none.
+    pub(crate) fn status_for(&self, model: &str, now: OffsetDateTime) -> &'static str {
         if !self.enabled {
             "disabled"
         } else if self
-            .quota
-            .exhaustion
-            .iter()
+            .exhaustion_for(model)
             .any(|bucket| bucket.scope == QuotaScope::Global && bucket.active(now))
         {
             "exhausted"
         } else if self
-            .quota
-            .active_refusals(now)
+            .refusals_for(model, now)
             .any(|refusal| refusal.scope == QuotaScope::Global)
         {
             "cooldown"

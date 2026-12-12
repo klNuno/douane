@@ -24,6 +24,9 @@ pub use store::{
     SubscriptionTier, reserve_windows, valid_base_url, valid_dialect, valid_reserve, valid_route,
 };
 
+#[cfg(test)]
+pub(crate) use store::Exhaustion;
+
 pub struct GoogleVerification {
     url: Option<String>,
 }

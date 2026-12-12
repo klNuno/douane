@@ -43,6 +43,8 @@ pub(crate) struct CallGuard {
     ledger: Arc<Ledger>,
     uncached_input: Option<u64>,
     clients: Option<(Arc<crate::clients::Clients>, u64)>,
+    /// Whether the call spends the account's allowance, and so the shares.
+    metered: bool,
 }
 impl CallGuard {
     pub fn new(ledger: Arc<Ledger>, account: &AccountCredential, model: &str) -> Self {
@@ -64,6 +66,7 @@ impl CallGuard {
             ledger,
             uncached_input: None,
             clients: None,
+            metered: !account.unmetered(model),
         }
     }
     /// Only mark a refusal as intermediate once its successor exists.
@@ -76,14 +79,17 @@ impl CallGuard {
         self
     }
 
-    /// Records the call under its client and counts it in the client usage
-    /// of its account.
+    /// Records the call under its client and counts a metered call in the
+    /// client usage of its account.
     pub fn for_client(
         mut self,
         clients: &Arc<crate::clients::Clients>,
         client: Option<&crate::clients::Client>,
     ) -> Self {
         self.call.client_id = client.map(|c| c.id.clone());
+        if !self.metered {
+            return self;
+        }
         let ticket = clients.call_started_on(
             &self.call.account_id,
             self.call.client_id.as_deref(),

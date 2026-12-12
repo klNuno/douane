@@ -205,6 +205,10 @@ model. An account that still answers `NOT_FOUND` for a model is skipped for it
 for 24 hours or until a restart, the next account is tried, and the account
 stays usable.
 
+### OpenCode Go free models
+
+OpenCode Go meters only its paid models. Once their shared allowance is spent, an account keeps serving the models whose id ends in `-free`: its five-hour, weekly and monthly windows, its reserve and the client shares apply to paid models only. A limit a free model hits blocks that model alone.
+
 ### Muse Code subscription
 
 Choose **Muse Code** in **Connect an account**, then authorize the displayed device code with your Meta account. This connects the direct Muse Code subscription. Muse models available through OpenCode Go remain a separate provider.
