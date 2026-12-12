@@ -26,7 +26,7 @@ pub(crate) use models::catalog;
 pub(crate) use models::{CodexEntry, catalog_rank, tier_id};
 pub use models::{Model, ModelCapabilities, ModelListing, SpeedCapability, SpeedOption};
 pub use quotas::reserve_reached_in;
-pub(crate) use routing::share_refusal_reset;
+pub(crate) use routing::{resting_refusal_until, share_refusal_reset};
 
 pub struct AppState {
     pub config: RwLock<Config>,
@@ -71,6 +71,12 @@ pub struct AppState {
     pub(crate) codex_client_version: Mutex<models::CodexVersion>,
     /// One raise of that version at a time, held until its reread is done.
     codex_version_raise: tokio::sync::Mutex<()>,
+    /// True once a stopping douane's grace period is over: the requests,
+    /// streams and sockets still running end, see [`AppState::stopped`].
+    stop: tokio::sync::watch::Sender<bool>,
+    /// A native socket holds a reader from admission until the ledger tracks
+    /// its call. The HTTP bridge holds one through the last downstream frame.
+    pub(crate) socket_turns: RwLock<()>,
 }
 
 /// The refusal of an Antigravity model outside the Gemini API route.
@@ -133,7 +139,24 @@ impl AppState {
             reasoning_levels: Mutex::new(BTreeMap::new()),
             codex_client_version: Mutex::new(models::CodexVersion::FLOOR),
             codex_version_raise: tokio::sync::Mutex::new(()),
+            stop: tokio::sync::watch::Sender::new(false),
+            socket_turns: RwLock::new(()),
         }))
+    }
+
+    /// Ends every request, stream and socket still running; each records
+    /// its call as stopped. Called when shutdown's grace period is over.
+    pub fn stop(&self) {
+        self.ledger
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.send_replace(true);
+    }
+
+    /// Resolves once [`AppState::stop`] was called.
+    pub async fn stopped(&self) {
+        let mut stop = self.stop.subscribe();
+        let _ = stop.wait_for(|stopped| *stopped).await;
     }
 
     /// Stores the quota readings that moved since the last pass.

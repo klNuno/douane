@@ -85,7 +85,7 @@ impl AppState {
             now: time::OffsetDateTime::now_utc(),
         };
         let mut held_back = None;
-        for (provider, route) in pools {
+        for (provider, route) in pools.iter().cloned() {
             let pool = route.as_deref().unwrap_or(provider.as_str());
             if owner.is_some() && provider != SubscriptionProvider::Antigravity
                 || config.disabled_models.contains(&format!("{pool}/{model}"))
@@ -109,8 +109,15 @@ impl AppState {
             );
             return Ok((model.into(), ordered, resting));
         }
-        Err(match held_back {
-            Some((pool, reset)) => share_refusal(&pool, reset),
+        if let Some((pool, reset)) = held_back {
+            return Err(share_refusal(&pool, reset));
+        }
+        let lifted = match owner {
+            None => request.limits_lift(&pools, &config).await,
+            Some(_) => None,
+        };
+        Err(match lifted {
+            Some(until) => resting_refusal(until),
             None => "no available subscription for this model; connect an account or wait for its quota reset".into(),
         })
     }
@@ -364,6 +371,23 @@ impl AppState {
     }
 }
 
+const RESTING: &str = "no available subscription for this model until ";
+
+/// Every account that could serve the model waits out a limit its provider
+/// reported; the message names the first moment one of them is free again.
+fn resting_refusal(until: time::OffsetDateTime) -> String {
+    format!(
+        "{RESTING}{}; its accounts wait for an upstream limit to lift",
+        crate::subscriptions::timestamp(until)
+    )
+}
+
+/// The moment a [`resting_refusal`] names, so its response can say when to retry.
+pub(crate) fn resting_refusal_until(message: &str) -> Option<time::OffsetDateTime> {
+    let rest = message.strip_prefix(RESTING)?;
+    crate::subscriptions::parse_timestamp(rest.split(';').next()?)
+}
+
 const SHARE_UNTIL: &str = " is used up until ";
 
 /// The first opening a share refusal names, so its response can say when to retry.
@@ -435,6 +459,79 @@ impl Eligibility<'_> {
         } else {
             (available, false)
         }
+    }
+
+    /// The first moment an account of these pools that the client may use
+    /// is free of the limits keeping it out, when every such account waits
+    /// for a known moment. Accounts kept out for another reason (a reserve,
+    /// a refused login, an unknown reset, the client's access) give no time.
+    async fn limits_lift(
+        &self,
+        pools: &[(SubscriptionProvider, Option<String>)],
+        config: &Config,
+    ) -> Option<time::OffsetDateTime> {
+        let mut first: Option<time::OffsetDateTime> = None;
+        for (provider, route) in pools {
+            let pool = route.as_deref().unwrap_or(provider.as_str());
+            if config
+                .disabled_models
+                .contains(&format!("{pool}/{}", self.model))
+            {
+                continue;
+            }
+            for account in self
+                .state
+                .accounts
+                .accounts_for_pool(*provider, route.as_deref())
+                .await
+            {
+                if let Some(at) = self.lifted_at(&account).await
+                    && at > self.now
+                {
+                    first = Some(first.map_or(at, |first| first.min(at)));
+                }
+            }
+        }
+        first
+    }
+
+    async fn lifted_at(&self, account: &AccountCredential) -> Option<time::OffsetDateTime> {
+        if !account.enabled
+            || !account.offers_model(self.model)
+            || self.client.is_some_and(|c| !c.may_use(account))
+            || !self.state.serves(&account.id, self.model, account.provider)
+        {
+            return None;
+        }
+        let now = self.now.unix_timestamp();
+        if let Some(client) = self.client
+            && !self
+                .state
+                .borrow_open(client, account, self.model, now, self.settings.release())
+                .await
+        {
+            return None;
+        }
+        let mut lifted = account.limits_lift_at(self.model, self.now)?;
+        let quota = self.state.quotas.for_account(account).await;
+        let use_snapshot_exhaustion = account.provider != SubscriptionProvider::Codex
+            || account.quota.last_observation_at.is_none();
+        if let Some(quota) = &quota
+            && use_snapshot_exhaustion
+            && quota.window_exhausted(self.now)
+            && !quota.usable_credits()
+        {
+            lifted = lifted.max(quota.exhausted_until(self.now)?);
+        }
+        if self.state.reserve_excludes_with(
+            account,
+            quota.as_ref(),
+            self.now,
+            self.settings.free_before_reset_seconds(),
+        ) {
+            return None;
+        }
+        Some(lifted)
     }
 
     fn offers(&self, account: &AccountCredential, owner: Option<&str>) -> bool {

@@ -303,7 +303,25 @@ pub async fn upgrade(
     upgrade
         .max_message_size(64 * 1024 * 1024)
         .max_frame_size(64 * 1024 * 1024)
-        .on_upgrade(move |socket| run(socket, state, headers))
+        .on_upgrade(move |socket| async move {
+            // Past a stopping douane's grace period the socket closes; the
+            // client reconnects to the next instance.
+            let stop = state.clone();
+            tokio::select! {
+                () = run(socket, state, headers) => {}
+                () = stop.stopped() => {}
+            }
+        })
+}
+
+/// Reject only the new turn. Closing the socket here would also cancel
+/// responses that are still draining on other lanes.
+pub(crate) fn stopping(request: &Value) -> Message {
+    let mut event = json!({"type":"error","status":503,"error":{"type":"proxy_error","message":relay::STOPPED}});
+    if let Some(lane) = request.get("stream_id") {
+        event["stream_id"] = lane.clone();
+    }
+    Message::Text(event.to_string().into())
 }
 
 async fn reject(socket: &mut WebSocket, message: &str) {
@@ -355,6 +373,10 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
         .await;
         return;
     }
+    let Ok(admission) = state.socket_turns.try_read() else {
+        close_for_recovery(&mut downstream).await;
+        return;
+    };
     let mut client = match state.clients.authenticate(&headers) {
         Ok(client) => Some(client),
         Err(refusal) => {
@@ -388,7 +410,7 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
             || (a.provider == SubscriptionProvider::OpenaiCompatible && a.route.is_none()))
     }) {
         initial["model"] = json!(format!("{}/{}", account.pool(), model));
-        crate::socket_compat::run(downstream, state, headers, initial).await;
+        crate::socket_compat::run(downstream, &state, headers, initial, admission).await;
         return;
     }
     initial["model"] = json!(model);
@@ -471,6 +493,7 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
         client.as_ref(),
         None,
     );
+    drop(admission);
     // Retain at most one request, and release its payload on the first forwarded event.
     let mut retry_request = Some(initial);
     // One token renewal per client request, so a token the provider keeps
@@ -498,6 +521,10 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
                             Err(_) => { reject(&mut downstream, "websocket message must be valid JSON").await; break; }
                         };
                         if body["type"] == "response.create" {
+                            let Ok(_admission) = state.socket_turns.try_read() else {
+                                if !downstream_send(&mut downstream, stopping(&body)).await { break; }
+                                continue;
+                            };
                             // Each request reads the client again: a revoked key stops here,
                             // and changed access or shares apply to the next request.
                             client = match state.clients.authenticate(&headers) {

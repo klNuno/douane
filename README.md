@@ -71,7 +71,7 @@ docker compose up -d   # with compose.yaml from this repository
 or without compose:
 
 ```sh
-docker run -d --name douane --restart unless-stopped \
+docker run -d --name douane --restart unless-stopped --stop-timeout 35 \
   -p 127.0.0.1:8787:8787 -v douane:/data ghcr.io/klnuno/douane:latest
 ```
 
@@ -110,6 +110,23 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 Model ids carry their provider prefix, for example `claude/...` or `codex/...`. The [client key](#client-keys) only identifies the caller to douane: authentication upstream uses the connected subscription.
 
 ![Accounts page with plan, state and reserve per account](docs/images/accounts.png)
+
+### Restarts and updates
+
+On SIGTERM or Ctrl-C douane stops accepting connections and lets the requests, streams and WebSocket turns already running finish for `server.shutdown_grace_seconds` (25 by default). What still runs then ends: a stream gets a last `error` event, a request still waiting for its upstream gets a 503, an idle WebSocket closes, and each call is recorded as `douane stopped before the answer finished`. douane then saves its quota readings and request log and exits with status 0.
+
+Keep the grace period below the supervisor's kill delay, or the end of a long answer and the last log rows are lost to SIGKILL: Docker kills after 10 s unless told otherwise (`compose.yaml` sets `stop_grace_period: 35s`, `docker run` takes `--stop-timeout 35`), systemd after `TimeoutStopSec` (90 s by default).
+
+From that stop until the new process listens, new connections are refused; at startup douane reads every provider's catalog before it listens, which takes a few seconds to tens of seconds. A reverse proxy can hold those requests instead of answering 502. Caddy retries a failed connection for any method:
+
+```caddyfile
+reverse_proxy 127.0.0.1:8787 {
+	lb_try_duration 60s
+	lb_try_interval 250ms
+}
+```
+
+Do not run the new version beside the old one on the same `auth_dir` to avoid that wait: both would rotate the same refresh tokens.
 
 ## Clients
 
