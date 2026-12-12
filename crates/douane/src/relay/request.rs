@@ -20,11 +20,13 @@ pub(super) fn configured_dialect(value: &str) -> Option<Dialect> {
     }
 }
 
+/// Mistral's own API, where its Chat dialect departs from OpenAI's.
+pub(super) fn mistral_api(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("api.mistral.ai"))
+}
+
 pub(super) fn prepare_mistral_chat(url: &str, body: &mut Value) {
-    let Ok(url) = reqwest::Url::parse(url) else {
-        return;
-    };
-    if url.host_str() != Some("api.mistral.ai") {
+    if !mistral_api(url) {
         return;
     }
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -37,6 +39,43 @@ pub(super) fn prepare_mistral_chat(url: &str, body: &mut Value) {
             && let Some(message) = message.as_object_mut()
         {
             message.remove("reasoning_content");
+        }
+    }
+}
+
+/// Mistral answers a reasoning model (DeepSeek among those it hosts) with
+/// `content` as an array of blocks, `thinking` first, where OpenAI-compatible
+/// clients such as OpenCode accept only a string or null and fail the whole
+/// answer. Each choice keeps its text parts as a string, or null when it had
+/// only thinking; the thinking is dropped as `wire` drops `reasoning_content`,
+/// so it never reaches the client's visible text or any log. Everything else
+/// in the chunk (role, tool calls, finish reason, usage) is left as sent.
+pub(super) fn mistral_chat_answer(answer: &mut Value) {
+    let Some(choices) = answer.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for choice in choices {
+        for key in ["delta", "message"] {
+            let Some(content) = choice.get_mut(key).and_then(|m| m.get_mut("content")) else {
+                continue;
+            };
+            let Value::Array(parts) = content else {
+                continue;
+            };
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter(|p| {
+                    p.get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "text")
+                })
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            *content = if texts.is_empty() {
+                Value::Null
+            } else {
+                Value::String(texts.concat())
+            };
         }
     }
 }
@@ -545,6 +584,9 @@ pub(super) struct UpstreamRequest {
     pub custom: std::collections::BTreeSet<String>,
     pub codex_sse: bool,
     pub native: bool,
+    /// A Chat client reads Mistral's Chat answers through
+    /// [`mistral_chat_answer`].
+    pub mistral_chat: bool,
     pub request_headers: HeaderMap,
     pub bytes: Bytes,
 }
@@ -841,12 +883,17 @@ impl RelayRequest {
             Err(_) => return Err(error(StatusCode::BAD_REQUEST, "cannot serialize request")),
         };
 
+        let mistral_chat = native
+            && to == Dialect::Chat
+            && account.provider == SubscriptionProvider::OpenaiCompatible
+            && mistral_api(&url);
         Ok(UpstreamRequest {
             url,
             to,
             custom,
             codex_sse,
             native,
+            mistral_chat,
             request_headers,
             bytes,
         })

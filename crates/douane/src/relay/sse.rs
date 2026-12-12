@@ -319,6 +319,9 @@ pub(super) async fn initial_codex_refusal(mut body: UpstreamBody) -> (UpstreamBo
 
 enum StreamFormat {
     Native,
+    /// Native Chat from Mistral, each chunk rewritten by
+    /// [`mistral_chat_answer`].
+    MistralChat,
     Meta,
     Gemini,
     Translated(Box<Bridge>),
@@ -383,6 +386,14 @@ impl StreamRelay {
             }
             match &mut self.format {
                 StreamFormat::Native => {}
+                StreamFormat::MistralChat => {
+                    if event["type"] == "__douane_stream_done" {
+                        output.push_str("data: [DONE]\n\n");
+                    } else {
+                        mistral_chat_answer(&mut event);
+                        output.push_str(&format!("data: {event}\n\n"));
+                    }
+                }
                 StreamFormat::Meta => {
                     let kind = event["type"].as_str().unwrap_or("message");
                     output.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
@@ -440,10 +451,12 @@ impl StreamRelay {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stream_response(
     upstream: UpstreamBody,
     from: Dialect,
     to: Dialect,
+    mistral_chat: bool,
     call: CallGuard,
     custom: std::collections::BTreeSet<String>,
     state: Arc<AppState>,
@@ -455,6 +468,7 @@ pub(super) fn stream_response(
         )),
         (true, Dialect::Gemini, _) => StreamFormat::Gemini,
         (true, _, SubscriptionProvider::Meta) => StreamFormat::Meta,
+        _ if mistral_chat => StreamFormat::MistralChat,
         _ => StreamFormat::Native,
     };
     let relay = StreamRelay {
@@ -466,7 +480,18 @@ pub(super) fn stream_response(
         account,
     };
     let stream = futures_util::stream::unfold(relay, |mut relay| async move {
-        let output = match relay.next_output().await {
+        // Past a stopping douane's grace period an open upstream ends here,
+        // once: the error below closes it, and the next turn ends the body.
+        let state = relay.state.clone();
+        let next = if relay.upstream.is_some() {
+            tokio::select! {
+                next = relay.next_output() => next,
+                () = state.stopped() => Err(super::STOPPED.to_owned()),
+            }
+        } else {
+            relay.next_output().await
+        };
+        let output = match next {
             Ok(output) => output?,
             Err(error) => {
                 // The bridge and frame readers return fixed diagnostic text.

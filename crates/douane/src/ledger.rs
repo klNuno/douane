@@ -106,6 +106,9 @@ pub struct Ledger {
     pub in_flight: AtomicU64,
     pub dropped_logs: AtomicU64,
     pub started: Instant,
+    /// Set once a stopping douane ends what outlasted its grace period, so
+    /// each call it cuts short says why.
+    pub stopping: std::sync::atomic::AtomicBool,
 }
 
 impl Ledger {
@@ -199,6 +202,7 @@ impl Ledger {
             in_flight: AtomicU64::new(0),
             dropped_logs: AtomicU64::new(0),
             started: Instant::now(),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         }))
     }
     pub fn record(&self, mut c: Call) {

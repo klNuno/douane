@@ -29,6 +29,77 @@ use std::sync::Arc;
 /// The largest request body any route accepts.
 pub const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
 
+/// Serves `state` on `listener` until `signal` resolves, then stops
+/// accepting connections and lets the requests, streams and socket turns in
+/// flight finish for up to `[server] shutdown_grace_seconds`. Whatever still
+/// runs then ends with [`relay::STOPPED`] and records its call, so the
+/// caller can save quotas and the ledger before the supervisor's SIGKILL.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: Arc<AppState>,
+    signal: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use std::future::IntoFuture;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let (signalled, on_signal) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, router(state.clone()))
+        .with_graceful_shutdown(async move {
+            signal.await;
+            let _ = signalled.send(());
+        })
+        .into_future();
+    tokio::pin!(server);
+    // The listener may finish in the same poll that delivers the signal.
+    // Even then upgraded sockets can still have calls to drain.
+    let mut served = tokio::select! {
+        result = &mut server => Some(result),
+        _ = on_signal => None,
+    };
+    let grace = Duration::from_secs(state.config.read().await.server.shutdown_grace_seconds);
+    let in_flight = || state.ledger.in_flight.load(Ordering::Relaxed);
+    tracing::info!(
+        in_flight = in_flight(),
+        grace_seconds = grace.as_secs(),
+        "stopping: no new connection, finishing the requests in flight"
+    );
+    // Upgraded sockets leave axum's count. Block new turns and wait for
+    // those still connecting to their provider before checking the ledger.
+    let drained = tokio::time::timeout(grace, async {
+        let (sockets, ()) = tokio::join!(state.socket_turns.write(), async {
+            if served.is_none() {
+                served = Some((&mut server).await);
+            }
+        });
+        while in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sockets
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(
+            in_flight = in_flight(),
+            "stopping: grace period over, ending the requests still running"
+        );
+    }
+    // Idle sockets close too: their clients reconnect to the next instance.
+    state.stop();
+    if drained.is_err() {
+        // Each ended request answers and records its call in a moment.
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            if served.is_none() {
+                served = Some((&mut server).await);
+            }
+            while in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+    served.unwrap_or(Ok(()))
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     let management = Router::new()
         .route("/accounts", get(management::accounts))

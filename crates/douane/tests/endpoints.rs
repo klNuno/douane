@@ -1511,3 +1511,208 @@ async fn an_endpoint_image_limit_is_set_reset_and_bounded() {
         refused.map(|_| ())
     );
 }
+
+/// What Mistral streams for a reasoning model it hosts, such as DeepSeek:
+/// `delta.content` as an array of blocks, the `thinking` blocks first.
+const MISTRAL_THOUGHT: &str = "private chain of thought";
+
+fn mistral_reasoning_chunks() -> Vec<Value> {
+    let chunk = |delta: Value, finish: Value| {
+        json!({"id":"c1","object":"chat.completion.chunk","created":1,"model":"deepseek-v4-1-flash-1017",
+            "choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+    };
+    let mut last = chunk(
+        json!({"tool_calls":[{"id":"call_1","type":"function","index":0,
+            "function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}),
+        json!("tool_calls"),
+    );
+    last["usage"] = json!({"prompt_tokens":43,"completion_tokens":21,
+        "completion_tokens_details":{"reasoning_tokens":18}});
+    vec![
+        chunk(json!({"role":"assistant","content":""}), Value::Null),
+        chunk(
+            json!({"index":0,"content":[{"type":"thinking","thinking":[{"type":"text","text":MISTRAL_THOUGHT}],"closed":false}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"index":0,"content":[{"type":"thinking","thinking":[{"type":"text","text":" ends"}],"closed":true}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"index":0,"content":[{"type":"text","text":"Bonjour"}]}),
+            Value::Null,
+        ),
+        chunk(json!({"content":" café"}), Value::Null),
+        last,
+    ]
+}
+
+async fn reasoning_stream(body: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    if request["stream"] != true {
+        return Json(
+            json!({"id":"c1","object":"chat.completion","model":request["model"],
+            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":[{"type":"text","text":MISTRAL_THOUGHT}]},
+                {"type":"text","text":"6"}]}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        )
+        .into_response();
+    }
+    let mut text: String = mistral_reasoning_chunks()
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .collect();
+    text.push_str("data: [DONE]\n\n");
+    // Split inside frames, as a network would.
+    let chunks: Vec<_> = text
+        .into_bytes()
+        .chunks(11)
+        .map(|b| Ok::<_, std::io::Error>(Bytes::copy_from_slice(b)))
+        .collect();
+    (
+        [("content-type", "text/event-stream")],
+        axum::body::Body::from_stream(futures_util::stream::iter(chunks)),
+    )
+        .into_response()
+}
+
+async fn reasoning_api() -> Server {
+    serve(
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"deepseek-v4-1-flash-1017"}]})) }),
+            )
+            .route("/v1/chat/completions", post(reasoning_stream)),
+    )
+    .await
+}
+
+/// The `data:` documents of an event stream, `[DONE]` as a string.
+fn data_frames(body: &str) -> Vec<Value> {
+    body.split("\n\n")
+        .filter_map(|frame| {
+            let data = frame
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:").map(str::trim_start))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if data.is_empty() {
+                None
+            } else if data == "[DONE]" {
+                Some(json!("[DONE]"))
+            } else {
+                Some(serde_json::from_str(&data).unwrap())
+            }
+        })
+        .collect()
+}
+
+/// OpenCode reads Mistral through its OpenAI-compatible SDK, which accepts
+/// only a string or null in `delta.content`. The array Mistral streams for
+/// a reasoning model became 12 failed answers behind an HTTP 200.
+#[tokio::test]
+async fn mistral_reasoning_streams_reach_chat_clients_as_plain_text() {
+    let mistral = reasoning_api().await;
+    let address = mistral
+        .url
+        .trim_start_matches("http://")
+        .parse::<std::net::SocketAddr>()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("api.mistral.ai", address)
+        .build()
+        .unwrap();
+    let other = reasoning_api().await;
+    let gateway = Gateway::with_upstream_client(
+        &[
+            endpoint(
+                "mistral",
+                &format!("http://api.mistral.ai:{}", address.port()),
+                "test-mistral",
+            ),
+            endpoint("other", &other.url, "test-other"),
+        ],
+        Some(client),
+    )
+    .await;
+    let stream = |model: &str| {
+        json!({"model":model,"stream":true,"stream_options":{"include_usage":true},
+            "messages":[{"role":"user","content":"read a.rs"}]})
+    };
+    let response = gateway
+        .client
+        .post(format!("{}/v1/chat/completions", gateway.server.url))
+        .json(&stream("mistral/deepseek-v4-1-flash-1017"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let body = response.text().await.unwrap();
+    assert!(!body.contains(MISTRAL_THOUGHT), "{body}");
+    assert!(!body.contains("thinking"), "{body}");
+    let frames = data_frames(&body);
+    assert_eq!(frames.last(), Some(&json!("[DONE]")), "{body}");
+    let chunks = &frames[..frames.len() - 1];
+    // The thinking-only chunks still arrive, with nothing to show.
+    assert_eq!(chunks.len(), mistral_reasoning_chunks().len(), "{body}");
+    let mut text = String::new();
+    for chunk in chunks {
+        let content = &chunk["choices"][0]["delta"]["content"];
+        assert!(content.is_string() || content.is_null(), "{chunk}");
+        text.push_str(content.as_str().unwrap_or_default());
+    }
+    assert_eq!(text, "Bonjour café");
+    let last = chunks.last().unwrap();
+    let expected = mistral_reasoning_chunks().pop().unwrap();
+    assert_eq!(last, &expected, "tools, finish and usage pass unchanged");
+    assert_eq!(chunks[0], mistral_reasoning_chunks()[0]);
+
+    // A buffered answer carries the same array in `message.content`.
+    let mut buffered = stream("mistral/deepseek-v4-1-flash-1017");
+    buffered["stream"] = json!(false);
+    let (status, answer) = gateway.post("/v1/chat/completions", buffered).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["choices"][0]["message"]["content"], "6", "{answer}");
+    assert!(!answer.to_string().contains(MISTRAL_THOUGHT), "{answer}");
+
+    // Another provider's stream reaches its client byte for byte.
+    let other_body = gateway
+        .client
+        .post(format!("{}/v1/chat/completions", gateway.server.url))
+        .json(&stream("other/deepseek-v4-1-flash-1017"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let upstream_body = reasoning_stream(Bytes::from(
+        serde_json::to_vec(&stream("deepseek-v4-1-flash-1017")).unwrap(),
+    ))
+    .await;
+    let upstream_body = axum::body::to_bytes(upstream_body.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(other_body.as_bytes(), &upstream_body[..]);
+
+    gateway.state.ledger.flush().await;
+    let calls = gateway.state.ledger.calls(10).await;
+    assert_eq!(calls.len(), 3);
+    for call in &calls {
+        assert_eq!(call.status, 200);
+        assert_eq!(call.error, None, "{:?}", call.error);
+    }
+    let logged =
+        serde_json::to_string(&gateway.admin(reqwest::Method::GET, "/calls", None).await).unwrap();
+    assert!(!logged.contains(MISTRAL_THOUGHT));
+    assert!(calls.iter().any(|call| call.output_tokens == 21));
+}

@@ -248,12 +248,14 @@ async fn pump(
     let _ = emit(&sender, Event::Finished(history)).await;
 }
 
-pub(crate) async fn run(
+pub(crate) async fn run<'a>(
     downstream: WebSocket,
-    state: Arc<AppState>,
+    state: &'a Arc<AppState>,
     headers: HeaderMap,
     initial: Value,
+    admission: tokio::sync::RwLockReadGuard<'a, ()>,
 ) {
+    let mut turn = Some(admission);
     let default_model = initial.get("model").cloned();
     let cache_key = initial
         .get("prompt_cache_key")
@@ -353,6 +355,9 @@ pub(crate) async fn run(
                 });
             }
         }
+        if active.is_none() && pending.is_empty() {
+            turn.take();
+        }
         tokio::select! {
             message = reader.next() => {
                 last_client = tokio::time::Instant::now();
@@ -363,7 +368,16 @@ pub(crate) async fn run(
                             Err(_) => { let _ = tokio::time::timeout(WRITE_TIMEOUT, writer.send(Message::Text(failure("invalid_request_error", "websocket message must be valid JSON").to_string().into()))).await; break; },
                         };
                         match request["type"].as_str() {
-                            Some("response.create") if pending.len() < PENDING_LIMIT && pending_bytes + text.len() <= HISTORY_BYTES => { pending_bytes += text.len(); pending.push_back((request, text.len())); },
+                            Some("response.create") if pending.len() < PENDING_LIMIT && pending_bytes + text.len() <= HISTORY_BYTES => {
+                                let Ok(admission) = state.socket_turns.try_read() else {
+                                    let refusal = crate::socket::stopping(&request);
+                                    if !matches!(tokio::time::timeout(WRITE_TIMEOUT, writer.send(refusal)).await, Ok(Ok(()))) { break; }
+                                    continue;
+                                };
+                                turn.replace(admission);
+                                pending_bytes += text.len();
+                                pending.push_back((request, text.len()));
+                            },
                             Some("response.cancel") => {
                                 let lane = request.get("stream_id");
                                 let id = request.get("response_id").and_then(Value::as_str);

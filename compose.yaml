@@ -2,6 +2,9 @@ services:
   douane:
     image: ghcr.io/klnuno/douane:latest
     restart: unless-stopped
+    # Room for the 25 s shutdown grace period before Docker's SIGKILL
+    # (10 s by default). See "Restarts and updates" in the README.
+    stop_grace_period: 35s
     # Loopback only: the dashboard and its management API have no login of
     # their own. See "Security and data" in the README before exposing it.
     ports:

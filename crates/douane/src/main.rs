@@ -92,9 +92,7 @@ async fn main() -> Result<()> {
             "no client yet: every API call is refused until one is created on the Clients page or with `douanectl client add`"
         );
     }
-    axum::serve(listener, douane::router(state.clone()))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    douane::serve(listener, state.clone(), shutdown()).await?;
     task.abort();
     state.quotas.save().await;
     state.ledger.flush().await;

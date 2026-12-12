@@ -515,6 +515,39 @@ impl AccountCredential {
             .max()
     }
 
+    /// When the limits this account reported stop keeping it from `model`:
+    /// the last deadline among its active refusals and exhausted buckets
+    /// that apply to the model, or `now` when none does. `None` when one has
+    /// no known end, or only a person can lift it (a refused login, a spent
+    /// paid budget): no wait would be true then.
+    pub(crate) fn limits_lift_at(
+        &self,
+        model: &str,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        use crate::subscriptions::cooldown::RefusalKind;
+        let mut lifted = now;
+        for refusal in self
+            .quota
+            .active_refusals(now)
+            .filter(|refusal| refusal.scope.applies(model))
+        {
+            if matches!(refusal.kind, RefusalKind::Auth | RefusalKind::Billing) {
+                return None;
+            }
+            lifted = lifted.max(parse_timestamp(&refusal.retry_at)?);
+        }
+        for bucket in self
+            .quota
+            .exhaustion
+            .iter()
+            .filter(|bucket| bucket.active(now) && bucket.scope.applies(model))
+        {
+            lifted = lifted.max(parse_timestamp(bucket.reset_at.as_deref()?)?);
+        }
+        Some(lifted)
+    }
+
     fn exhaustion_deadlines(
         &self,
         now: OffsetDateTime,

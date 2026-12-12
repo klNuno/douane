@@ -17,6 +17,8 @@ use tokio::{net::TcpListener, task::JoinHandle};
 const MUSE: &str = "muse-spark-1.3-contributor";
 const TEXT: &str = "Salut 😀 café";
 
+const SPENT_GO_WAIT: u64 = 3600;
+
 #[derive(Clone)]
 struct Seen {
     path: String,
@@ -67,9 +69,38 @@ async fn answer(
     let body: Value = serde_json::from_slice(&body).unwrap();
     upstream.seen.lock().unwrap().push(Seen {
         path: uri.path().to_owned(),
-        headers,
+        headers: headers.clone(),
         body: body.clone(),
     });
+    // A spent Go subscription refuses each call until its window resets.
+    if headers
+        .get("authorization")
+        .is_some_and(|value| value == "Bearer spent-go-key")
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", SPENT_GO_WAIT.to_string())],
+            Json(
+                json!({"type":"error","error":{"type":"SubscriptionUsageLimitError",
+                "message":"Subscription usage limit reached."}}),
+            ),
+        )
+            .into_response();
+    }
+    // The same refusal without a wait: douane infers its own cooldown.
+    if headers
+        .get("authorization")
+        .is_some_and(|value| value == "Bearer bare-go-key")
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(
+                json!({"type":"error","error":{"type":"SubscriptionUsageLimitError",
+                "message":"Subscription usage limit reached."}}),
+            ),
+        )
+            .into_response();
+    }
     if body["model"] == MUSE && !uri.path().ends_with("/responses") {
         return (
             StatusCode::BAD_REQUEST,
@@ -767,5 +798,230 @@ async fn meta_late_subscription_usage_survives_prompt_client_completion() {
         })
         .await
         .expect("private quota telemetry must survive the completed client response");
+    }
+}
+
+/// A spent OpenCode Go subscription: one upstream 429, then every request
+/// until its reset. Douane answers the wait the account really has, so a
+/// client pauses instead of retrying a 503 eighty times in four minutes,
+/// and another pool serving the model still answers.
+#[tokio::test]
+async fn a_spent_go_subscription_answers_its_real_wait_and_keeps_alternatives() {
+    let upstream = Arc::new(Upstream::default());
+    let server = serve(
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"glm-5.3-flash"}]})) }),
+            )
+            .route("/v1/chat/completions", post(answer))
+            .with_state(upstream.clone()),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.server.auth_dir = directory.path().join("accounts");
+    config.server.database = directory.path().join("calls.sqlite");
+    let state = AppState::new(config, None).unwrap();
+    let (_, key) = state
+        .clients
+        .create(douane::clients::ClientPatch {
+            name: Some("tests".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    for account in [
+        json!({"provider":"opencode_go","access_token":"spent-go-key","base_url":server.url}),
+        json!({"type":"openai_compatible","route":"other","base_url":format!("{}/v1", server.url),
+            "api_key":"other-key","dialect":"chat"}),
+    ] {
+        state.accounts.import(account, None).await.unwrap();
+    }
+    state.refresh_models().await;
+    let gateway = serve(douane::router(state.clone())).await;
+    let client = reqwest::Client::new();
+    let post = |path: &str, model: &str| {
+        let body = if path == "messages" {
+            json!({"model":model,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]})
+        } else {
+            json!({"model":model,"messages":[{"role":"user","content":"hi"}]})
+        };
+        client
+            .post(format!("{}/v1/{path}", gateway.url))
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+    };
+    let wait = |response: &reqwest::Response| -> u64 {
+        response
+            .headers()
+            .get("retry-after")
+            .unwrap_or_else(|| panic!("{} without retry-after", response.status()))
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let first = post("chat/completions", "opencode_go/glm-5.3-flash")
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 429);
+    assert_eq!(wait(&first), SPENT_GO_WAIT);
+    for path in ["chat/completions", "chat/completions", "messages"] {
+        let refused = post(path, "opencode_go/glm-5.3-flash").await.unwrap();
+        assert_eq!(refused.status(), 429, "{path}");
+        let seconds = wait(&refused);
+        assert!(
+            (SPENT_GO_WAIT - 5..=SPENT_GO_WAIT).contains(&seconds),
+            "{path}: {seconds}"
+        );
+        assert_eq!(refused.headers()["x-should-retry"], "false");
+        let body: Value = refused.json().await.unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("until"), "{message}");
+    }
+    // The spent account was asked once; the model stays open elsewhere.
+    let other = post("chat/completions", "glm-5.3-flash").await.unwrap();
+    assert_eq!(other.status(), 200);
+    let seen = upstream.seen.lock().unwrap();
+    let keys: Vec<_> = seen
+        .iter()
+        .map(|seen| seen.headers["authorization"].to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys, ["Bearer spent-go-key", "Bearer other-key"]);
+    drop(seen);
+    state.ledger.flush().await;
+    let mut statuses: Vec<u16> = state
+        .ledger
+        .calls(20)
+        .await
+        .iter()
+        .map(|call| call.status)
+        .collect();
+    statuses.sort();
+    assert_eq!(statuses, [200, 429, 429, 429, 429]);
+}
+
+/// An upstream 429 without `retry-after` still tells the client when douane
+/// will ask that account again, the cooldown it really holds, on the first
+/// refusal and on the local ones that follow.
+#[tokio::test]
+async fn an_upstream_limit_without_a_wait_answers_the_cooldown_douane_holds() {
+    let upstream = Arc::new(Upstream::default());
+    let server = serve(
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"glm-5.3-flash"}]})) }),
+            )
+            .route("/v1/chat/completions", post(answer))
+            .with_state(upstream.clone()),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.server.auth_dir = directory.path().join("accounts");
+    config.server.database = directory.path().join("calls.sqlite");
+    let state = AppState::new(config, None).unwrap();
+    let (_, key) = state
+        .clients
+        .create(douane::clients::ClientPatch {
+            name: Some("tests".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .accounts
+        .import(
+            json!({"provider":"opencode_go","access_token":"bare-go-key","base_url":server.url}),
+            None,
+        )
+        .await
+        .unwrap();
+    state.refresh_models().await;
+    let gateway = serve(douane::router(state.clone())).await;
+    let client = reqwest::Client::new();
+    let mut previous = i64::MAX;
+    for attempt in 0..2 {
+        let refused = client
+            .post(format!("{}/v1/chat/completions", gateway.url))
+            .bearer_auth(&key)
+            .json(&json!({"model":"opencode_go/glm-5.3-flash",
+                "messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 429, "attempt {attempt}");
+        let wait: i64 = refused
+            .headers()
+            .get("retry-after")
+            .unwrap_or_else(|| panic!("attempt {attempt} without retry-after"))
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Douane rests an account 30 s after a limit that names no end.
+        assert!((1..=30).contains(&wait), "attempt {attempt}: {wait}");
+        assert!(wait <= previous, "the wait counts down");
+        previous = wait;
+    }
+    // A limit with no known end leaves its only account resting, still
+    // asked when nothing else serves the model.
+    assert_eq!(upstream.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn the_last_refusal_does_not_hide_an_earlier_reset() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let upstream = serve(Router::new()
+        .route("/v1/models",get(||async {Json(json!({"data":[{"id":"glm-5.3-flash"}]}))}))
+        .route("/v1/chat/completions",post(move || async move {
+            let wait = if calls.fetch_add(1,Ordering::Relaxed)==0 {"30"} else {"3600"};
+            (StatusCode::TOO_MANY_REQUESTS,[("retry-after",wait)],Json(json!({"type":"error","error":{"type":"SubscriptionUsageLimitError","message":"Subscription usage limit reached."}})))
+        }))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.server.auth_dir = directory.path().join("accounts");
+    config.server.database = directory.path().join("calls.sqlite");
+    let state = AppState::new(config, None).unwrap();
+    let (_, key) = state
+        .clients
+        .create(douane::clients::ClientPatch {
+            name: Some("tests".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    for token in ["test-one", "test-two"] {
+        state
+            .accounts
+            .import(
+                json!({"provider":"opencode_go","access_token":token,"base_url":upstream.url}),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    state.refresh_models().await;
+    let gateway = serve(douane::router(state)).await;
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let response=client.post(format!("{}/v1/chat/completions", gateway.url))
+            .bearer_auth(&key)
+            .json(&json!({"model":"opencode_go/glm-5.3-flash","messages":[{"role":"user","content":"hi"}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), 429);
+        let wait: u64 = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (25..=30).contains(&wait),
+            "expected the first reset, got {wait}s"
+        );
+        assert!(!response.headers().contains_key("x-should-retry"));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 }
