@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { Snippet } from 'svelte';
 	import Copy from '@lucide/svelte/icons/copy';
 	import Check from '@lucide/svelte/icons/check';
 	import KeyRound from '@lucide/svelte/icons/key-round';
@@ -6,7 +7,7 @@
 	import { copyText } from '$lib/clipboard';
 	import { t } from '$lib/i18n.svelte';
 	// The key lives only in this component: closing it drops the last copy the dashboard holds.
-	let { name, key, close }: { name: string; key: string; close: () => void } = $props();
+	let { name, key, close, children }: { children?: Snippet; name: string; key: string; close: () => void } = $props();
 	let copied = $state(false);
 	let failure = $state('');
 	async function copy() { try { await copyText(key); copied = true; failure = ''; } catch { copied = false; failure = t('common.copyRefused'); } }
@@ -15,7 +16,7 @@
 <Modal title={t('clients.keyTitle', { name })} {close}>
 	<p class="once"><KeyRound size={17}/>{t('clients.keyOnce')}</p>
 	<div class="key-field"><code>{key}</code><button class="button primary" onclick={copy}>{#if copied}<Check size={17}/>{t('clients.copied')}{:else}<Copy size={17}/>{t('clients.copyKey')}{/if}</button></div>
-	<p class="dialog-text">{t('clients.keyBoite')}</p>
+	{#if children}{@render children()}{:else}<p class="dialog-text">{t('clients.keyBoite')}</p>{/if}
 	{#if failure}<p class="dialog-error" role="alert">{failure}</p>{/if}
 	<div class="dialog-actions"><button class="button" onclick={close}>{t('common.close')}</button></div>
 </Modal>

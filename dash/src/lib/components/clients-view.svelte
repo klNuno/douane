@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Activity from '@lucide/svelte/icons/activity';
 	import Plus from '@lucide/svelte/icons/plus';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
@@ -15,7 +16,7 @@
 	import ClientStats from './client-stats.svelte';
 	import { management, pools as poolsOf, privateLabel, providerName, formatDecimal, resetLabel, formatDate, usageKinds, usageKindLabel, usageFamily, type Account, type Client, type ClientSaved, type ClientsReport, type ClientUsage, type Pool, type UsageKind } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
-	let { report, accounts, busy, updated }: { report: ClientsReport | null; accounts: Account[]; busy: string; updated: (message: string) => Promise<void> } = $props();
+	let { report, accounts, busy, updated, activity }: { activity: (id: string) => void; report: ClientsReport | null; accounts: Account[]; busy: string; updated: (message: string) => Promise<void> } = $props();
 	const noKeyColor = '#d6def0';
 	const formerColor = '#9b8ec4';
 	const palette = ['#7899ff', '#4dd4ac', '#f4c154', '#c792ea', '#5ccfe6', '#ff9e7a', '#a3e635', '#f78fb3'];
@@ -111,7 +112,7 @@
 	<div class="heading-actions"><button class="button primary" disabled={!report || !!busy} onclick={() => editor = { client: null }}><Plus size={20}/>{t('clients.new')}</button></div>
 </div>
 
-{#if report}<ClientStats {clients} {colors} {noKeyColor} {formerColor} version={report}/>{/if}
+{#if report && clients.length}<ClientStats {clients} {colors} {noKeyColor} {formerColor} version={report}/>{/if}
 
 {#if report && !clients.length}
 	<section class="ledger"><EmptyState title={t('clients.emptyTitle')} description={t('clients.emptyDescription')} action={t('clients.new')} onclick={() => editor = { client: null }}/></section>
@@ -127,6 +128,7 @@
 				<header>
 					<div class="client-title"><span class="client-dot"></span><h2>{client.name}</h2><code title={t('clients.createdAt', { date: formatDate(client.created_at) })}>{client.key_hint}</code></div>
 					<div class="card-actions">
+						<button class="icon-button" title={t('activity.title')} aria-label={t('activity.forClient', { name: client.name })} onclick={() => activity(client.id)}><Activity size={17}/></button>
 						<button class="icon-button" title={t('clients.editTitle', { name: client.name })} aria-label={t('clients.editTitle', { name: client.name })} disabled={!!busy} onclick={() => editor = { client }}><Pencil size={18}/></button>
 						<button class="icon-button" title={t('clients.rotate')} aria-label={t('clients.rotateNamed', { name: client.name })} disabled={!!busy} onclick={() => { failure = ''; confirmation = { kind: 'rotate', client }; }}><RotateCcwKey size={18}/></button>
 						<button class="icon-button danger" title={t('clients.delete')} aria-label={t('clients.deleteNamed', { name: client.name })} disabled={!!busy} onclick={() => { failure = ''; confirmation = { kind: 'delete', client }; }}><Trash2 size={18}/></button>
