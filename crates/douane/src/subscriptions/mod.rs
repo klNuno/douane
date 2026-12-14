@@ -126,6 +126,12 @@ pub(crate) fn now() -> String {
     timestamp(time::OffsetDateTime::now_utc())
 }
 
+/// The provider name of a custom endpoint whose billing Douane reads
+/// (`OpenRouter`, `Refuseless`, `Mistral`), `None` for any other base URL.
+pub fn billing_name(base_url: Option<&str>) -> Option<&'static str> {
+    compatible_quota::BillingApi::for_base_url(base_url).map(compatible_quota::BillingApi::name)
+}
+
 pub(crate) fn timestamp(value: time::OffsetDateTime) -> String {
     value
         .format(&time::format_description::well_known::Rfc3339)

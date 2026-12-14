@@ -22,6 +22,9 @@ impl QuotaScope {
             // GPT models it hosts, which Google calls third-party (`3p`).
             Self::Family(family) if family == "gemini" => model.starts_with("gemini-"),
             Self::Family(family) if family == "3p" => !model.starts_with("gemini-"),
+            // OpenRouter's `:free` variants share one daily request allowance
+            // apart from what its paid models spend.
+            Self::Family(family) if family == FREE_VARIANTS => model.ends_with(FREE_VARIANTS),
             Self::Family(family) => model
                 .strip_prefix("claude-")
                 .is_some_and(|id| id.split('-').next() == Some(family.as_str())),
@@ -42,9 +45,17 @@ pub(crate) fn unmetered(provider: SubscriptionProvider, model: &str) -> bool {
     provider == SubscriptionProvider::OpencodeGo && model.ends_with("-free")
 }
 
+/// The family of a custom endpoint's free variants (OpenRouter's
+/// `vendor/model:free`).
+const FREE_VARIANTS: &str = ":free";
+
 /// A limit an unmetered model hits is that model's own: the allowance it
-/// does not spend stays open to the paid models.
+/// does not spend stays open to the paid models. A custom endpoint's `:free`
+/// variant hits the allowance all free variants share, never the paid one.
 fn unmetered_scope(provider: SubscriptionProvider, model: &str) -> Option<QuotaScope> {
+    if provider == SubscriptionProvider::OpenaiCompatible && model.ends_with(FREE_VARIANTS) {
+        return Some(QuotaScope::Family(FREE_VARIANTS.to_owned()));
+    }
     unmetered(provider, model).then(|| QuotaScope::Model(model.to_owned()))
 }
 
@@ -383,6 +394,45 @@ pub(crate) fn google_duration(text: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_free_variant_rate_limit_keeps_the_paid_models_open() {
+        let refusal = |model: &str| {
+            classify_http(
+                SubscriptionProvider::OpenaiCompatible,
+                model,
+                429,
+                &HeaderMap::new(),
+                Some(&json!({"error":{"message":"Rate limit exceeded: free-models-per-day","code":429}})),
+                None,
+                OffsetDateTime::UNIX_EPOCH,
+                Transport::Http,
+            )
+            .unwrap()
+        };
+        let free = refusal("vendor/model-a:free");
+        assert!(free.scope.applies("vendor/model-b:free"));
+        assert!(!free.scope.applies("vendor/model-a"));
+        // A paid model's own limit still pauses the account.
+        assert!(
+            refusal("vendor/model-a")
+                .scope
+                .applies("vendor/model-a:free")
+        );
+        // Elsewhere `:free` means nothing.
+        let other = classify_http(
+            SubscriptionProvider::Kimi,
+            "kimi:free",
+            429,
+            &HeaderMap::new(),
+            None,
+            None,
+            OffsetDateTime::UNIX_EPOCH,
+            Transport::Http,
+        )
+        .unwrap();
+        assert!(other.scope.applies("kimi-paid"));
+    }
 
     #[test]
     fn explicit_google_and_header_delays_keep_their_own_deadlines() {

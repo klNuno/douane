@@ -10,7 +10,7 @@ mod compatible;
 mod copilot;
 #[cfg(test)]
 pub(super) use antigravity::antigravity_catalog;
-pub(crate) use codex::{CodexEntry, CodexVersion, tier_id};
+pub(crate) use codex::{CodexEntry, CodexVersion, codex_tiers, speed_tier, tier_id};
 
 pub(super) enum AccountListing {
     Ids(BTreeSet<String>),
@@ -78,6 +78,8 @@ pub struct SpeedCapability {
 pub struct SpeedOption {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 fn yes() -> bool {
@@ -305,10 +307,9 @@ impl AppState {
             Discovery::NativeUnavailable => (self.native_fallback(account, previous), true),
             Discovery::CompatibleUnavailable => {
                 tracing::warn!(pool = %account.pool(), "model listing unavailable, keeping the previous catalog");
-                (
-                    compatible_fallback(account, previous),
-                    account.models.is_empty(),
-                )
+                let mut kept = compatible_fallback(account, previous);
+                self.with_catalog_facts(account, &mut kept);
+                (kept, account.models.is_empty())
             }
         };
         // A fallback or explicit list is also account-specific.

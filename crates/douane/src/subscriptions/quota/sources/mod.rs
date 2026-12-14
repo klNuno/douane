@@ -49,15 +49,15 @@ impl QuotaService {
                 .bearer_auth(&account.access_token),
         )
         .await;
-        let credits = match (api, result) {
-            (BillingApi::MistralVibe, Err(SubscriptionError::Upstream(403))) => vec![],
+        let billing = match (api, result) {
+            (BillingApi::MistralVibe, Err(SubscriptionError::Upstream(403))) => Default::default(),
             (_, result) => api.parse(&result?, time::OffsetDateTime::now_utc())?,
         };
         Ok(Observation {
-            windows: vec![],
+            windows: billing.windows,
             plan: None,
             subscription: None,
-            credits,
+            credits: billing.credits,
             organization_id: None,
             received: time::OffsetDateTime::now_utc(),
         })

@@ -374,7 +374,7 @@ impl QuotaService {
                 QuotaSnapshot {
                     account_id: id.into(),
                     provider: account.provider,
-                    windows: vec![],
+                    windows: observation.windows,
                     updated_at: now(),
                     error: None,
                     subscription: None,

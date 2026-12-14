@@ -1273,7 +1273,14 @@ async fn a_mistral_reasoning_model_lists_its_efforts_and_receives_the_chosen_one
         json!(["none", "low", "high", "xhigh", "max"])
     );
     assert_eq!(deepseek["context_length"], 1048576);
-    assert!(row("mistral/mistral-embed")["thinking"].is_null());
+    // An embedding model cannot answer a chat: it leaves the list.
+    assert!(
+        !models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "mistral/mistral-embed")
+    );
     let probes = |seen: &Upstream| {
         seen.seen
             .lock()

@@ -845,7 +845,8 @@ async fn compatible_quota_does_not_persist_a_key_balance() {
                 &json!({"available": 7, "unit": "usd"}),
                 time::OffsetDateTime::now_utc(),
             )
-            .unwrap(),
+            .unwrap()
+            .credits,
     };
     service
         .complete_refresh(&id, &credential, Ok(reading), Trigger::Manual)
@@ -1008,7 +1009,11 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
         store.record_refusal(&account.id, refusal).await.unwrap();
         let first = service.refresh(&account.id).await.unwrap();
         assert!(first.error.is_none());
-        assert!(first.windows.is_empty());
+        // A spent allowance shows as an empty bar, yet never pauses the
+        // account: the upstream's own refusal does that.
+        let now = time::OffsetDateTime::now_utc();
+        assert!(!first.window_exhausted(now));
+        assert_eq!(first.exhausted_until(now), Some(now));
         match name {
             "openrouter" => {
                 assert_eq!(first.credits.len(), 2);
@@ -1016,29 +1021,41 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                 assert_eq!(first.credits[0].remaining, None);
                 assert_eq!(first.credits[1].unit, "requests");
                 assert_eq!(first.credits[1].remaining, Some(0.0));
+                // The free-model allowance resets daily: also a window.
+                assert_eq!(first.windows.len(), 1);
+                let daily = &first.windows[0];
+                assert_eq!(daily.id, "openrouter-free-daily");
+                assert_eq!(daily.remaining_percent, Some(0.0));
+                assert_eq!(daily.reset_at, first.credits[1].reset_at);
             }
             "refuseless" => {
+                assert!(first.windows.is_empty(), "a balance has no window");
                 assert_eq!(first.credits.len(), 2);
                 assert_eq!(first.credits[0].remaining, Some(0.0));
                 assert_eq!(first.credits[1].limit, None);
                 assert_eq!(first.credits[1].remaining, Some(0.0));
             }
             "mistral-vibe" => {
-                assert_eq!(first.credits.len(), 1);
-                let budget = &first.credits[0];
+                // A monthly allowance is a window, not a credit in percent.
+                assert!(first.credits.is_empty());
+                assert_eq!(first.windows.len(), 1);
+                let budget = &first.windows[0];
                 assert_eq!(budget.id, "mistral-vibe-monthly");
-                assert_eq!(budget.unit, "%");
-                assert_eq!(budget.remaining, Some(62.5));
-                assert_eq!(budget.used, Some(37.5));
+                assert_eq!(budget.label, "Vibe Code monthly quota");
+                assert_eq!(budget.remaining_percent, Some(62.5));
                 assert_eq!(budget.reset_at.as_deref(), Some("2026-12-01T00:00:00Z"));
 
                 vibe_forbidden.store(true, Ordering::Relaxed);
                 let unavailable = service.refresh(&account.id).await.unwrap();
                 assert!(unavailable.error.is_none());
                 assert!(unavailable.credits.is_empty());
-                assert!(service.get(&account.id).await.unwrap().credits.is_empty());
+                assert!(unavailable.windows.is_empty());
+                assert!(service.get(&account.id).await.unwrap().windows.is_empty());
             }
-            "mistral-studio" => assert!(first.credits.is_empty()),
+            "mistral-studio" => {
+                assert!(first.credits.is_empty());
+                assert!(first.windows.is_empty());
+            }
             _ => unreachable!(),
         }
         let saved = store.get(&account.id).await.unwrap();

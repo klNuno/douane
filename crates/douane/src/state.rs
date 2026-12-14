@@ -23,7 +23,7 @@ use models::AccountListing;
 use models::antigravity_catalog;
 #[cfg(test)]
 pub(crate) use models::catalog;
-pub(crate) use models::{CodexEntry, catalog_rank, tier_id};
+pub(crate) use models::{CodexEntry, catalog_rank, codex_tiers, speed_tier, tier_id};
 pub use models::{Model, ModelCapabilities, ModelListing, SpeedCapability, SpeedOption};
 pub use quotas::reserve_reached_in;
 pub(crate) use routing::{resting_refusal_until, share_refusal_reset};
@@ -65,6 +65,9 @@ pub struct AppState {
     /// account and model, read once and kept across refreshes. Empty when it
     /// answered without a list.
     reasoning_levels: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// Model facts from models.dev for API-key routes, kept next to the
+    /// database and refreshed at most daily by the poller.
+    pub model_catalog: crate::models_dev::ModelCatalog,
     /// The Codex version the native model listing is read as: OpenAI lists a
     /// new model only to clients at least as new as the release that brought
     /// it, so this follows the newest client that asked for the catalog.
@@ -113,6 +116,20 @@ impl AppState {
         ));
         let resets = Arc::new(ResetManager::new(accounts.clone(), oauth.clone())?);
         let ledger = Ledger::open(&config.server.database)?;
+        let model_catalog = crate::models_dev::ModelCatalog::open(
+            config
+                .server
+                .database
+                .parent()
+                .map(|dir| {
+                    if dir.as_os_str().is_empty() {
+                        std::path::Path::new(".")
+                    } else {
+                        dir
+                    }
+                })
+                .map(std::path::Path::to_path_buf),
+        );
         let clients = Arc::new(crate::clients::Clients::open(&config.server.auth_dir)?);
         Ok(Arc::new(Self {
             config: RwLock::new(config),
@@ -137,6 +154,7 @@ impl AppState {
             refused: Mutex::new(BTreeMap::new()),
             listed: Mutex::new(BTreeMap::new()),
             reasoning_levels: Mutex::new(BTreeMap::new()),
+            model_catalog,
             codex_client_version: Mutex::new(models::CodexVersion::FLOOR),
             codex_version_raise: tokio::sync::Mutex::new(()),
             stop: tokio::sync::watch::Sender::new(false),

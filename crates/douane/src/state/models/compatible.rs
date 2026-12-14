@@ -5,15 +5,7 @@ use super::{
 impl AppState {
     pub(super) async fn compatible_models(&self, account: &AccountCredential) -> Discovery {
         use SubscriptionProvider::*;
-        let base = account
-            .base_url
-            .as_deref()
-            .unwrap_or(match account.provider {
-                Meta => crate::subscriptions::meta::API,
-                OpencodeGo => "https://opencode.ai/zen/go/v1",
-                Qwen => "https://portal.qwen.ai/v1",
-                _ => "",
-            });
+        let base = listing_base(account);
         if base.is_empty() {
             return Discovery::Bundled;
         }
@@ -23,8 +15,22 @@ impl AppState {
         let Some(rows) = listing["data"].as_array() else {
             return Discovery::CompatibleUnavailable;
         };
+        let catalog = matches!(account.provider, OpenaiCompatible | OpencodeGo)
+            .then(|| self.model_catalog.index())
+            .flatten();
+        let entry = |id: &str| {
+            catalog
+                .as_deref()
+                .and_then(|index| index.entry(account, id))
+        };
+        // Embedding, moderation, OCR, speech and image models cannot answer a
+        // chat: the row's own fields decide, then the catalog.
         let mut available: Vec<_> = rows
             .iter()
+            .filter(|row| {
+                let id = row["id"].as_str().unwrap_or_default();
+                upstream_chats(row).unwrap_or_else(|| entry(id).is_none_or(|e| e.chat))
+            })
             .filter_map(|row| compatible_model(account.provider, row))
             .collect();
         // Only a Chat endpoint carries reasoning_effort.
@@ -38,6 +44,18 @@ impl AppState {
             self.reasoning_levels_for(account, base, &probe, &mut available)
                 .await;
         }
+        // What the listing and the probe did not say comes from the catalog,
+        // for the model's exact upstream id only.
+        let rows: std::collections::HashMap<&str, &Value> = rows
+            .iter()
+            .filter_map(|row| Some((row["id"].as_str()?, row)))
+            .collect();
+        for model in &mut available {
+            if let (Some(entry), Some(row)) = (entry(&model.id), rows.get(model.id.as_str())) {
+                crate::models_dev::enrich(model, row, entry);
+            }
+        }
+        crate::openrouter::shape_rows(account, base, &mut available);
         Discovery::Live(available)
     }
 
@@ -139,6 +157,43 @@ impl AppState {
     }
 }
 
+impl AppState {
+    /// The rows a custom endpoint or OpenCode Go serves without a live
+    /// listing take the same facts as a listing: the OpenRouter row rules,
+    /// then the catalog, where a model that cannot chat leaves and only the
+    /// fields still missing are filled.
+    pub(super) fn with_catalog_facts(&self, account: &AccountCredential, models: &mut Vec<Model>) {
+        use SubscriptionProvider::*;
+        crate::openrouter::shape_rows(account, listing_base(account), models);
+        let Some(index) = matches!(account.provider, OpenaiCompatible | OpencodeGo)
+            .then(|| self.model_catalog.index())
+            .flatten()
+        else {
+            return;
+        };
+        models.retain(|model| index.entry(account, &model.id).is_none_or(|e| e.chat));
+        for model in models {
+            if let Some(entry) = index.entry(account, &model.id) {
+                crate::models_dev::enrich(model, &Value::Null, entry);
+            }
+        }
+    }
+}
+
+/// The API base the model listing reads; empty for a provider without one.
+fn listing_base(account: &AccountCredential) -> &str {
+    use SubscriptionProvider::*;
+    account
+        .base_url
+        .as_deref()
+        .unwrap_or(match account.provider {
+            Meta => crate::subscriptions::meta::API,
+            OpencodeGo => "https://opencode.ai/zen/go/v1",
+            Qwen => "https://portal.qwen.ai/v1",
+            _ => "",
+        })
+}
+
 fn listing_headers(account: &AccountCredential) -> axum::http::HeaderMap {
     crate::relay::upstream_headers(account, &axum::http::HeaderMap::new())
 }
@@ -157,9 +212,39 @@ fn compatible_model(provider: SubscriptionProvider, row: &Value) -> Option<Model
             .or_else(|| row["context_window"].as_u64())
             .or_else(|| row["max_context_length"].as_u64())
             .or_else(|| native.and_then(|v| v["limit"]["context"].as_u64())),
-        max_output_tokens: native.and_then(|v| v["limit"]["output"].as_u64()),
-        thinking: row.get("thinking").cloned(),
+        max_output_tokens: row["max_output_tokens"]
+            .as_u64()
+            .or_else(|| row["max_completion_tokens"].as_u64())
+            .or_else(|| row["top_provider"]["max_completion_tokens"].as_u64())
+            .or_else(|| native.and_then(|v| v["limit"]["output"].as_u64())),
+        thinking: row
+            .get("thinking")
+            .filter(|thinking| !thinking.is_null())
+            .cloned()
+            .or_else(|| {
+                // A row that says the model does not reason (Mistral's
+                // `capabilities.reasoning: false`) offers no effort at all.
+                (row.pointer("/capabilities/reasoning")
+                    .and_then(Value::as_bool)
+                    == Some(false))
+                .then(|| json!({ "levels": [] }))
+            }),
         metadata: native.map(|v| json!({"muse-code":v})),
         ..Model::default()
     })
+}
+
+/// Whether a listing row says its model answers a chat: Mistral's
+/// `capabilities.completion_chat`, OpenRouter's
+/// `architecture.output_modalities`. `None` when the row does not say.
+fn upstream_chats(row: &Value) -> Option<bool> {
+    if let Some(chat) = row
+        .pointer("/capabilities/completion_chat")
+        .and_then(Value::as_bool)
+    {
+        return Some(chat);
+    }
+    row.pointer("/architecture/output_modalities")
+        .and_then(Value::as_array)
+        .map(|out| out.iter().any(|m| m == "text"))
 }
