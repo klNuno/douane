@@ -288,10 +288,30 @@ fn project_capabilities(row: &mut Value, model: &Model, codex: Option<&CodexEntr
         }
     }
     if let Some(native) = codex.and_then(|entry| entry.native.as_ref()) {
-        if let Some(tiers) = native.get("service_tiers") {
-            row["service_tiers"] = tiers.clone();
+        let speed = codex_speed(native);
+        // One tier list, never two: the row's own `service_tiers`, or for an
+        // older catalog the speeds its `additional_speed_tiers` name.
+        match native
+            .get("service_tiers")
+            .filter(|tiers| tiers.as_array().is_some_and(|t| !t.is_empty()))
+        {
+            Some(tiers) => row["service_tiers"] = tiers.clone(),
+            None => {
+                let tiers: Vec<_> = speed
+                    .iter()
+                    .flat_map(|speed| &speed.options)
+                    .filter(|option| option.id != "default")
+                    .map(|option| json!({"id":option.id,"name":option.label}))
+                    .collect();
+                if let Some(row) = row.as_object_mut() {
+                    row.remove("service_tiers");
+                    if !tiers.is_empty() {
+                        row.insert("service_tiers".into(), json!(tiers));
+                    }
+                }
+            }
         }
-        if let Some(speed) = codex_speed(native) {
+        if let Some(speed) = speed {
             capabilities.insert("speed".into(), json!(speed));
         }
     }
@@ -300,22 +320,23 @@ fn project_capabilities(row: &mut Value, model: &Model, codex: Option<&CodexEntr
     }
 }
 
+/// The speeds a Codex row offers. `service_tiers` is the list when it names
+/// a tier; `additional_speed_tiers` only stands in for an older catalog,
+/// where `fast` is the old id of `priority`. Cost tiers (`flex`) change the
+/// price, not the speed, and are left out.
 fn codex_speed(native: &serde_json::Map<String, Value>) -> Option<SpeedCapability> {
-    let default = native.get("default_service_tier").and_then(tier_id);
-    let tiers = |field| {
-        native
-            .get(field)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-    };
-    // Other service tiers can change cost or scheduling without promising speed.
-    let service_speed =
-        tiers("service_tiers").filter(|tier| matches!(tier_id(tier), Some("default" | "priority")));
+    let default = native
+        .get("default_service_tier")
+        .and_then(tier_id)
+        .map(crate::state::speed_tier);
     let mut options: Vec<SpeedOption> = Vec::new();
-    for tier in service_speed.chain(tiers("additional_speed_tiers")) {
-        let Some(id) = tier_id(tier) else { continue };
-        if !options.iter().any(|option| option.id == id) {
+    for tier in crate::state::codex_tiers(native) {
+        let Some(id) = tier_id(tier).map(crate::state::speed_tier) else {
+            continue;
+        };
+        if matches!(id, "default" | "priority" | "ultrafast")
+            && !options.iter().any(|option| option.id == id)
+        {
             options.push(SpeedOption {
                 id: id.to_owned(),
                 label: tier["name"]
@@ -347,6 +368,7 @@ fn speed_label(id: &str) -> String {
     match id {
         "default" => "Standard".into(),
         "fast" | "priority" => "Fast".into(),
+        "ultrafast" => "Ultrafast".into(),
         _ => id.to_owned(),
     }
 }
@@ -426,6 +448,61 @@ pub async fn auth_file_models(
         .map(|m| json!({"id":m.id,"display_name":m.name,"context_length":m.context_length}))
         .collect();
     Json(json!({"models":models}))
+}
+
+#[cfg(test)]
+mod codex_speed_tests {
+    use super::*;
+
+    fn speed(native: Value) -> (Vec<(String, String)>, Option<String>) {
+        let speed = codex_speed(native.as_object().unwrap()).unwrap();
+        (
+            speed
+                .options
+                .into_iter()
+                .map(|option| (option.id, option.label))
+                .collect(),
+            speed.default,
+        )
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn service_tiers_are_the_list_and_legacy_fast_is_priority() {
+        // A current catalog: its tiers, named as it names them, no
+        // duplicate Fast from the deprecated field, no cost tier.
+        let (options, default) = speed(json!({
+            "service_tiers":[{"id":"priority","name":"Fast"},{"id":"ultrafast","name":"Ultrafast"},{"id":"flex","name":"Flex"}],
+            "additional_speed_tiers":["fast"],
+            "default_service_tier":"priority"
+        }));
+        assert_eq!(
+            options,
+            pairs(&[("priority", "Fast"), ("ultrafast", "Ultrafast")])
+        );
+        assert_eq!(default.as_deref(), Some("priority"));
+        // An older catalog: `fast` stands for `priority`.
+        let (options, default) = speed(json!({"additional_speed_tiers":["fast"]}));
+        assert_eq!(options, pairs(&[("priority", "Fast")]));
+        assert_eq!(default, None);
+        let (options, _) = speed(
+            json!({"service_tiers":[], "additional_speed_tiers":["fast", "ultrafast"],
+            "default_service_tier":"default"}),
+        );
+        assert_eq!(
+            options,
+            pairs(&[
+                ("default", "Standard"),
+                ("priority", "Fast"),
+                ("ultrafast", "Ultrafast")
+            ])
+        );
+    }
 }
 
 #[cfg(test)]

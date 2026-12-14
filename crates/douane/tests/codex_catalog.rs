@@ -264,6 +264,12 @@ async fn native_catalog_only_offers_tiers_supported_by_the_clients_subscriptions
         generic(&first).await["service_tiers"],
         json!([priority, "ultrafast"])
     );
+    // Every account this key may use offers Ultrafast: it stays.
+    assert_eq!(
+        generic(&first).await["capabilities"]["speed"],
+        json!({"options":[{"id":"priority","label":"Fast"},{"id":"ultrafast","label":"Ultrafast"}],
+            "default":"ultrafast"})
+    );
     f.replies.lock().unwrap().insert(
         "1".into(),
         json!({"models":[{"slug":"gpt-6.2-sol", "service_tiers":["priority"], "additional_speed_tiers":[{"id":"fast","name":"Fast"}]},
@@ -291,12 +297,13 @@ async fn native_catalog_only_offers_tiers_supported_by_the_clients_subscriptions
     assert!(sol.get("default_service_tier").is_none());
     let generic_sol = generic(&both).await;
     assert_eq!(generic_sol["service_tiers"], sol["service_tiers"]);
-    let options = generic_sol["capabilities"]["speed"]["options"]
-        .as_array()
-        .unwrap();
-    assert!(options.iter().any(|option| option["id"] == "priority"));
-    assert!(options.iter().any(|option| option["id"] == "fast"));
-    assert!(!options.iter().any(|option| option["id"] == "ultrafast"));
+    // One Fast, under its current id: the deprecated `fast` of the same
+    // catalog is not a second option. Ultrafast is left out, as one account
+    // lacks it.
+    assert_eq!(
+        generic_sol["capabilities"]["speed"]["options"],
+        json!([{"id":"priority","label":"Fast"}])
+    );
     let mut account =
         serde_json::to_value(f.state.accounts.get(&f.accounts[1]).await.unwrap()).unwrap();
     account["models"] = json!(["gpt-6.2-astra"]);

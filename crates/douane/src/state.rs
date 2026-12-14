@@ -23,7 +23,7 @@ use models::AccountListing;
 use models::antigravity_catalog;
 #[cfg(test)]
 pub(crate) use models::catalog;
-pub(crate) use models::{CodexEntry, catalog_rank, tier_id};
+pub(crate) use models::{CodexEntry, catalog_rank, codex_tiers, speed_tier, tier_id};
 pub use models::{Model, ModelCapabilities, ModelListing, SpeedCapability, SpeedOption};
 pub use quotas::reserve_reached_in;
 pub(crate) use routing::{resting_refusal_until, share_refusal_reset};

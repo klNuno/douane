@@ -301,20 +301,49 @@ pub(crate) fn tier_id(value: &Value) -> Option<&str> {
     value.as_str().or_else(|| value["id"].as_str())
 }
 
+/// A tier's current id: `fast` is the old name of `priority`.
+pub(crate) fn speed_tier(id: &str) -> &str {
+    if id == "fast" { "priority" } else { id }
+}
+
+/// The tiers a Codex row offers: `service_tiers` when it names one, else
+/// the deprecated `additional_speed_tiers` of an older catalog.
+pub(crate) fn codex_tiers(row: &serde_json::Map<String, Value>) -> std::slice::Iter<'_, Value> {
+    let listed = |field| {
+        row.get(field)
+            .and_then(Value::as_array)
+            .filter(|tiers| !tiers.is_empty())
+    };
+    listed("service_tiers")
+        .or_else(|| listed("additional_speed_tiers"))
+        .map_or_else(|| [].iter(), |tiers| tiers.iter())
+}
+
+/// Keeps the tiers every source offers, compared by current id whichever
+/// field each source lists them in. Routing picks an account without
+/// looking at the tier, so a tier only some accounts offer would reach one
+/// that refuses it or serves it at standard speed: it is left out.
 fn intersect_tiers(
     mut row: serde_json::Map<String, Value>,
     sources: &[Option<&Value>],
 ) -> serde_json::Map<String, Value> {
+    let offered: Vec<BTreeSet<&str>> = sources
+        .iter()
+        .flatten()
+        .filter_map(|source| source.as_object())
+        .map(|source| {
+            codex_tiers(source)
+                .filter_map(tier_id)
+                .map(speed_tier)
+                .collect()
+        })
+        .collect();
     for field in ["service_tiers", "additional_speed_tiers"] {
         if let Some(tiers) = row.get_mut(field).and_then(Value::as_array_mut) {
             tiers.retain(|tier| {
-                tier_id(tier).is_some_and(|id| {
-                    sources.iter().flatten().all(|source| {
-                        source[field]
-                            .as_array()
-                            .is_some_and(|other| other.iter().any(|tier| tier_id(tier) == Some(id)))
-                    })
-                })
+                tier_id(tier)
+                    .map(speed_tier)
+                    .is_some_and(|id| offered.iter().all(|tiers| tiers.contains(id)))
             });
         }
     }
