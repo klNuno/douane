@@ -7,7 +7,7 @@
 use crate::{
     settings::{QuotaDisplay, QuotaWindows, Settings},
     subscriptions::{AccountSummary, QuotaCredits, QuotaSnapshot, QuotaWindow},
-    subscriptions::{SubscriptionProvider, parse_timestamp},
+    subscriptions::{SubscriptionProvider, billing_name, parse_timestamp, valid_route},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -29,19 +29,69 @@ pub fn provider_name(provider: SubscriptionProvider) -> &'static str {
     }
 }
 
-fn rank(provider: SubscriptionProvider) -> (usize, &'static str) {
-    let first = [
-        SubscriptionProvider::Claude,
-        SubscriptionProvider::Codex,
-        SubscriptionProvider::Antigravity,
-    ];
-    (
-        first
-            .iter()
-            .position(|p| *p == provider)
-            .unwrap_or(first.len()),
-        provider_name(provider),
-    )
+/// Where an account's quota shows: under its subscription, or for a custom
+/// endpoint whose billing Douane reads, under its route.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Provider(SubscriptionProvider),
+    Route(String),
+}
+
+impl Group {
+    fn of(account: &AccountSummary) -> Option<Self> {
+        if account.provider.reports_quota() {
+            return Some(Self::Provider(account.provider));
+        }
+        let route = account.route.as_deref()?;
+        (account.provider == SubscriptionProvider::OpenaiCompatible
+            && valid_route(route)
+            && billing_name(account.base_url.as_deref()).is_some())
+        .then(|| Self::Route(route.to_owned()))
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Provider(provider) => provider.as_str(),
+            Self::Route(route) => route,
+        }
+    }
+
+    /// A route reads as its provider's name, with the route itself when it
+    /// is not just that name (`Mistral (mistral-team)`).
+    fn name(&self, members: &[Member]) -> String {
+        match self {
+            Self::Provider(provider) => provider_name(*provider).to_owned(),
+            Self::Route(route) => {
+                let name = members
+                    .iter()
+                    .find_map(|(account, _)| billing_name(account.base_url.as_deref()))
+                    .unwrap_or("API");
+                if name.eq_ignore_ascii_case(route) {
+                    name.to_owned()
+                } else {
+                    format!("{name} ({route})")
+                }
+            }
+        }
+    }
+
+    fn rank(&self) -> (usize, String) {
+        let first = [
+            SubscriptionProvider::Claude,
+            SubscriptionProvider::Codex,
+            SubscriptionProvider::Antigravity,
+        ];
+        match self {
+            Self::Provider(provider) => (
+                first
+                    .iter()
+                    .position(|p| p == provider)
+                    .unwrap_or(first.len()),
+                provider_name(*provider).to_owned(),
+            ),
+            Self::Route(route) => (first.len() + 1, route.clone()),
+        }
+    }
 }
 
 type Member<'a> = (&'a AccountSummary, Option<&'a QuotaSnapshot>);
@@ -56,40 +106,51 @@ pub fn overview(
         .iter()
         .map(|snapshot| (snapshot.account_id.as_str(), snapshot))
         .collect();
-    let mut groups: BTreeMap<SubscriptionProvider, Vec<Member>> = BTreeMap::new();
+    let mut groups: BTreeMap<Group, Vec<Member>> = BTreeMap::new();
     // A disabled account serves no request, so it takes no bar and no part
     // in an average; the admin dashboard still shows it.
-    let shown = accounts
-        .iter()
-        .filter(|a| a.enabled && a.provider.reports_quota());
-    for account in shown {
+    for account in accounts.iter().filter(|a| a.enabled) {
+        let Some(group) = Group::of(account) else {
+            continue;
+        };
         groups
-            .entry(account.provider)
+            .entry(group)
             .or_default()
             .push((account, snapshots.get(account.id.as_str()).copied()));
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|(provider, _)| rank(*provider));
+    groups.sort_by_key(|(group, _)| group.rank());
     let providers: Vec<Value> = groups
         .into_iter()
-        .map(|(provider, mut members)| {
+        .map(|(group, mut members)| {
             members.sort_by_cached_key(|(account, _)| {
                 (label(&account.name).to_lowercase(), account.id.clone())
             });
-            let display = settings.quota_display(provider);
-            let mut entries: Vec<Value> = match display {
-                QuotaDisplay::Accounts => members
+            let name = group.name(&members);
+            // Display choices are kept per subscription; a route shows its
+            // accounts one by one.
+            let provider = match &group {
+                Group::Provider(provider) => Some(*provider),
+                Group::Route(_) => None,
+            };
+            let display = provider
+                .map(|p| settings.quota_display(p))
+                .unwrap_or_default();
+            let mut entries: Vec<Value> = match (display, provider) {
+                (QuotaDisplay::Average, Some(provider)) => {
+                    vec![average_entry(provider, &members, settings)]
+                }
+                _ => members
                     .iter()
                     .map(|(account, snapshot)| account_entry(account, *snapshot))
                     .collect(),
-                QuotaDisplay::Average => vec![average_entry(provider, &members, settings)],
             };
-            if let Some(choice) = settings.quota_windows(provider) {
+            if let Some(choice) = provider.and_then(|p| settings.quota_windows(p)) {
                 for entry in &mut entries {
                     arrange(&mut entry["windows"], choice);
                 }
             }
-            json!({"provider":provider.as_str(),"name":provider_name(provider),"display":display,"entries":entries})
+            json!({"provider":group.id(),"name":name,"display":display,"entries":entries})
         })
         .collect();
     json!({"object":"quotas","updated_at":timestamp(Some(&updated_at)),"providers":providers})
@@ -248,30 +309,47 @@ fn merge_windows(snapshots: &[(&QuotaSnapshot, f64)]) -> Vec<Value> {
         .collect()
 }
 
-/// Credits merge by id. A total is known only when every contributor knows it.
+/// Credits merge by id. A total is known only when every contributor knows
+/// it; the reset is the earliest one.
 fn merge_credits(snapshots: &[&QuotaSnapshot]) -> Vec<Value> {
-    let mut merged: Vec<(&QuotaCredits, Option<f64>, Option<f64>, Option<f64>)> = vec![];
+    struct Merge<'a> {
+        first: &'a QuotaCredits,
+        remaining: Option<f64>,
+        limit: Option<f64>,
+        used: Option<f64>,
+        resets: Vec<&'a str>,
+    }
+    let mut merged: Vec<Merge> = vec![];
     for credit in snapshots.iter().flat_map(|s| &s.credits) {
         let add =
             |total: Option<f64>, value: Option<f64>| total.zip(number(value)).map(|(a, b)| a + b);
-        match merged.iter_mut().find(|(first, ..)| first.id == credit.id) {
-            Some((_, remaining, limit, used)) => {
-                *remaining = add(*remaining, credit.remaining);
-                *limit = add(*limit, credit.limit);
-                *used = add(*used, credit.used);
+        let reset = credit.reset_at.as_deref();
+        match merged.iter_mut().find(|m| m.first.id == credit.id) {
+            Some(m) => {
+                m.remaining = add(m.remaining, credit.remaining);
+                m.limit = add(m.limit, credit.limit);
+                m.used = add(m.used, credit.used);
+                m.resets.extend(reset);
             }
-            None => merged.push((
-                credit,
-                number(credit.remaining),
-                number(credit.limit),
-                number(credit.used),
-            )),
+            None => merged.push(Merge {
+                first: credit,
+                remaining: number(credit.remaining),
+                limit: number(credit.limit),
+                used: number(credit.used),
+                resets: reset.into_iter().collect(),
+            }),
         }
     }
     merged
         .into_iter()
-        .map(|(first, remaining, limit, used)| {
-            json!({"id":first.id,"label":first.label,"unit":first.unit,"remaining":remaining,"limit":limit,"used":used})
+        .map(|m| {
+            let reset = m
+                .resets
+                .into_iter()
+                .filter_map(|r| parse_timestamp(r).map(|time| (time, r)))
+                .min()
+                .map(|(_, r)| r);
+            json!({"id":m.first.id,"label":m.first.label,"unit":m.first.unit,"remaining":m.remaining,"limit":m.limit,"used":m.used,"reset_at":reset})
         })
         .collect()
 }
@@ -314,7 +392,7 @@ fn window_value(id: &str, label: &str, remaining: Option<f64>, reset_at: Option<
 }
 
 fn credit(credit: &QuotaCredits) -> Value {
-    json!({"id":credit.id,"label":credit.label,"unit":credit.unit,"remaining":number(credit.remaining),"limit":number(credit.limit),"used":number(credit.used)})
+    json!({"id":credit.id,"label":credit.label,"unit":credit.unit,"remaining":number(credit.remaining),"limit":number(credit.limit),"used":number(credit.used),"reset_at":timestamp(credit.reset_at.as_deref())})
 }
 
 fn status(account: &AccountSummary) -> &'static str {
@@ -562,6 +640,81 @@ mod tests {
     }
 
     #[test]
+    fn api_key_routes_with_a_billing_reader_show_under_their_route() {
+        let compatible = |id: &str, route: &str, base: &str| {
+            let mut account = summary(id, SubscriptionProvider::OpenaiCompatible, "ready");
+            account.route = Some(route.into());
+            account.base_url = Some(base.into());
+            account
+        };
+        let mut parked = compatible("parked", "openrouter", "https://openrouter.ai/api/v1");
+        parked.enabled = false;
+        let accounts = vec![
+            compatible("vibe", "mistral", "https://api.mistral.ai/v1"),
+            compatible("team", "mistral-team", "https://api.mistral.ai/v1"),
+            compatible("router", "openrouter", "https://openrouter.ai/api/v1"),
+            parked,
+            compatible("house", "house", "https://llm.example/v1"),
+            summary("claude", SubscriptionProvider::Claude, "ready"),
+        ];
+        let mut vibe = snapshot(
+            "vibe",
+            vec![quota_window(
+                "mistral-vibe-monthly",
+                Some(62.5),
+                Some("2027-01-01T00:00:00Z"),
+            )],
+            vec![],
+        );
+        vibe.provider = SubscriptionProvider::OpenaiCompatible;
+        let mut budget = quota_credit("openrouter-budget", Some(15.0), Some(20.0));
+        budget.reset_at = Some("2027-01-01T00:00:00Z".into());
+        let mut router = snapshot(
+            "router",
+            vec![quota_window(
+                "openrouter-budget",
+                Some(75.0),
+                Some("2027-01-01T00:00:00Z"),
+            )],
+            vec![budget],
+        );
+        router.provider = SubscriptionProvider::OpenaiCompatible;
+        let value = overview(
+            accounts,
+            vec![vibe, router],
+            &Settings::default(),
+            "2026-12-14T12:00:00Z".into(),
+        );
+        let groups: Vec<(&str, &str)> = value["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["provider"].as_str().unwrap(), p["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("claude", "Claude"),
+                ("mistral", "Mistral"),
+                ("mistral-team", "Mistral (mistral-team)"),
+                ("openrouter", "OpenRouter"),
+            ]
+        );
+        let mistral = &value["providers"][1]["entries"][0];
+        assert_eq!(
+            mistral["windows"][0],
+            json!({"id":"mistral-vibe-monthly","label":"mistral-vibe-monthly label",
+                "used_percent":37.0,"remaining_percent":63.0,"reset_at":"2027-01-01T00:00:00Z"})
+        );
+        let openrouter = &value["providers"][3];
+        assert_eq!(openrouter["entries"].as_array().unwrap().len(), 1);
+        let entry = &openrouter["entries"][0];
+        assert_eq!(entry["windows"][0]["remaining_percent"], 75.0);
+        assert_eq!(entry["credits"][0]["reset_at"], "2027-01-01T00:00:00Z");
+        assert_eq!(entry["credits"][0]["limit"], 20.0);
+    }
+
+    #[test]
     fn disabled_accounts_take_no_bar() {
         let accounts = vec![
             summary("kept", SubscriptionProvider::Claude, "ready"),
@@ -805,7 +958,7 @@ mod tests {
         );
         assert_eq!(
             entry["credits"],
-            json!([{"id":"codex-credits","label":"Credits","unit":"credits","remaining":15.5,"limit":null,"used":null}])
+            json!([{"id":"codex-credits","label":"Credits","unit":"credits","remaining":15.5,"limit":null,"used":null,"reset_at":null}])
         );
     }
 

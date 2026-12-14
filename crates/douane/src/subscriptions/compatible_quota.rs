@@ -1,4 +1,4 @@
-use super::{QuotaCredits, SubscriptionError, parse_timestamp, timestamp};
+use super::{QuotaCredits, QuotaWindow, SubscriptionError, parse_timestamp, timestamp};
 use serde_json::Value;
 use time::OffsetDateTime;
 
@@ -37,17 +37,73 @@ impl BillingApi {
         }
     }
 
+    /// Readable provider name for a route's quota group.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::Refuseless => "Refuseless",
+            Self::MistralVibe => "Mistral",
+        }
+    }
+
     pub(super) fn parse(
         self,
         response: &Value,
         observed: OffsetDateTime,
-    ) -> Result<Vec<QuotaCredits>, SubscriptionError> {
-        match self {
-            Self::OpenRouter => openrouter(&response["data"], observed),
-            Self::Refuseless => refuseless(response),
-            Self::MistralVibe => mistral_vibe(response),
-        }
+    ) -> Result<Billing, SubscriptionError> {
+        let credits = match self {
+            Self::OpenRouter => openrouter(&response["data"], observed)?,
+            Self::Refuseless => refuseless(response)?,
+            Self::MistralVibe => mistral_vibe(response)?,
+        };
+        Ok(Billing::from(credits))
     }
+}
+
+/// One billing read: periodic allowances as windows, balances as credits.
+#[derive(Debug, Default)]
+pub(crate) struct Billing {
+    pub windows: Vec<QuotaWindow>,
+    pub credits: Vec<QuotaCredits>,
+}
+
+impl From<Vec<QuotaCredits>> for Billing {
+    /// A credit with a known share of a positive limit and a reset date is
+    /// also a window: its bar empties and refills like a subscription's. A
+    /// percentage allowance (Mistral's Vibe Code quota) is only a window. A
+    /// balance without a limit or a reset stays a credit. Window ids are the
+    /// credit ids, none of which routing counts as an account-wide window:
+    /// a spent allowance shows, the upstream's own refusal pauses routing.
+    fn from(credits: Vec<QuotaCredits>) -> Self {
+        let mut billing = Self::default();
+        for credit in credits {
+            if let Some(window) = window(&credit) {
+                billing.windows.push(window);
+                if credit.unit == "%" {
+                    continue;
+                }
+            }
+            billing.credits.push(credit);
+        }
+        billing
+    }
+}
+
+fn window(credit: &QuotaCredits) -> Option<QuotaWindow> {
+    let finite = |v: Option<f64>| v.filter(|v| v.is_finite());
+    let limit = finite(credit.limit).filter(|limit| *limit > 0.0)?;
+    let reset_at = credit.reset_at.clone()?;
+    let used = finite(credit.used)
+        .or_else(|| finite(credit.remaining).map(|remaining| limit - remaining))?
+        .clamp(0.0, limit);
+    Some(QuotaWindow {
+        id: credit.id.clone(),
+        label: credit.label.clone(),
+        remaining_percent: Some(100.0 - used / limit * 100.0),
+        reset_at: Some(reset_at),
+        used: Some(used),
+        limit: Some(limit),
+    })
 }
 
 fn credit(id: &str, label: &str, unit: &str, remaining: Option<f64>) -> QuotaCredits {
@@ -110,6 +166,11 @@ fn openrouter(
         entry.used = key_budget
             .and_then(|budget| budget["spend_usd"].as_f64())
             .or_else(|| openrouter_key_spend(data));
+        entry.reset_at = key_budget
+            .and_then(|budget| budget["resets_at"].as_str())
+            .and_then(parse_timestamp)
+            .or_else(|| openrouter_key_reset(data["limit_reset"].as_str()?, observed))
+            .map(timestamp);
         credits.push(entry);
     }
     let daily = &data["free_model_daily_requests"];
@@ -132,6 +193,27 @@ fn openrouter(
         return Err(SubscriptionError::InvalidResponse);
     }
     Ok(credits)
+}
+
+/// When a key cap with `limit_reset` rolls over: OpenRouter's spend windows
+/// are UTC, a day at 00:00, a week on Monday and a month on the first
+/// (https://openrouter.ai/docs/api/reference/limits).
+fn openrouter_key_reset(reset: &str, observed: OffsetDateTime) -> Option<OffsetDateTime> {
+    let today = observed.to_offset(time::UtcOffset::UTC).date();
+    let date = match reset {
+        "daily" => today.next_day()?,
+        "weekly" => today.checked_add(time::Duration::days(
+            7 - i64::from(today.weekday().number_days_from_monday()),
+        ))?,
+        "monthly" => match today.month() {
+            time::Month::December => {
+                time::Date::from_calendar_date(today.year() + 1, time::Month::January, 1).ok()?
+            }
+            month => time::Date::from_calendar_date(today.year(), month.next(), 1).ok()?,
+        },
+        _ => return None,
+    };
+    Some(date.midnight().assume_utc())
 }
 
 fn openrouter_key_spend(data: &Value) -> Option<f64> {
@@ -210,7 +292,8 @@ fn mistral_vibe(response: &Value) -> Result<Vec<QuotaCredits>, SubscriptionError
         "%",
         Some((100.0 - used).max(0.0)),
     );
-    entry.used = Some(used);
+    entry.used = Some(used.min(100.0));
+    entry.limit = Some(100.0);
     entry.reset_at = budget["reset_at"]
         .as_str()
         .and_then(parse_timestamp)
@@ -238,6 +321,82 @@ mod tests {
         assert_eq!(openrouter(&data, observed).unwrap()[1].used, Some(12.0));
         data["include_byok_in_limit"] = Value::Bool(false);
         assert_eq!(openrouter(&data, observed).unwrap()[1].used, Some(8.0));
+    }
+
+    #[test]
+    fn a_resetting_budget_with_a_known_share_is_also_a_window() {
+        let observed = OffsetDateTime::UNIX_EPOCH;
+        let data = json!({
+            "effective_budget": {"scope": "key_limit", "remaining_usd": 15, "limit_usd": 20,
+                "spend_usd": 5, "resets_at": "2027-01-01T00:00:00Z"},
+            "limit": 20, "limit_remaining": 15,
+            "free_model_daily_requests": {"limit": 1000, "used": 250, "remaining": 750}
+        });
+        let billing = Billing::from(openrouter(&data, observed).unwrap());
+        let ids: Vec<_> = billing.credits.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["openrouter-budget", "openrouter-free-daily"]);
+        assert_eq!(billing.windows.len(), 2);
+        assert_eq!(billing.windows[0].id, "openrouter-budget");
+        assert_eq!(billing.windows[0].remaining_percent, Some(75.0));
+        assert_eq!(
+            billing.windows[0].reset_at.as_deref(),
+            Some("2027-01-01T00:00:00Z")
+        );
+        assert_eq!(billing.windows[1].remaining_percent, Some(75.0));
+        assert_eq!(
+            billing.windows[1].reset_at.as_deref(),
+            Some("1970-01-02T00:00:00Z")
+        );
+
+        // A budget without a reset, or a balance without a limit, stays a
+        // credit only.
+        let data =
+            json!({"effective_budget": {"remaining_usd": 15, "limit_usd": 20, "spend_usd": 5}});
+        let billing = Billing::from(openrouter(&data, observed).unwrap());
+        assert!(billing.windows.is_empty());
+        assert_eq!(billing.credits.len(), 1);
+        let billing = Billing::from(refuseless(&json!({"available": 7, "unit": "usd"})).unwrap());
+        assert!(billing.windows.is_empty());
+        assert_eq!(billing.credits.len(), 1);
+    }
+
+    #[test]
+    fn a_key_cap_resets_on_its_documented_utc_boundary() {
+        // Thursday 2026-12-17 13:45 UTC. OpenRouter's spend windows are UTC:
+        // a day at 00:00, a week on Monday, a month on the first.
+        let observed = time::macros::datetime!(2026-12-17 13:45 UTC);
+        let cap = |reset: Value, extra: Value| {
+            let mut data = json!({"limit": 10, "limit_remaining": 4, "limit_reset": reset,
+                "usage_daily": 6, "usage_weekly": 6, "usage_monthly": 6});
+            for (key, value) in extra.as_object().unwrap() {
+                data[key] = value.clone();
+            }
+            let billing = Billing::from(openrouter(&data, observed).unwrap());
+            (billing.credits[0].reset_at.clone(), billing.windows)
+        };
+        for (reset, at) in [
+            ("daily", "2026-12-18T00:00:00Z"),
+            ("weekly", "2026-12-21T00:00:00Z"),
+            ("monthly", "2027-01-01T00:00:00Z"),
+        ] {
+            let (credit, windows) = cap(json!(reset), json!({}));
+            assert_eq!(credit.as_deref(), Some(at), "{reset}");
+            assert_eq!(windows.len(), 1, "{reset}");
+            assert_eq!(windows[0].id, "openrouter-key");
+            assert_eq!(windows[0].remaining_percent, Some(40.0));
+            assert_eq!(windows[0].reset_at.as_deref(), Some(at));
+        }
+        // The key budget's own instant wins; a cap that never resets stays
+        // a credit.
+        let (credit, _) = cap(
+            json!("monthly"),
+            json!({"budgets": [{"scope": "key_limit", "spend_usd": 6,
+                "resets_at": "2027-01-01T00:00:00.000Z"}]}),
+        );
+        assert_eq!(credit.as_deref(), Some("2027-01-01T00:00:00Z"));
+        let (credit, windows) = cap(Value::Null, json!({"usage": 6}));
+        assert_eq!(credit, None);
+        assert!(windows.is_empty());
     }
 
     #[test]
