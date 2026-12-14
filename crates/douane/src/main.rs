@@ -52,6 +52,18 @@ async fn main() -> Result<()> {
     }
     let state = AppState::new(config, Some(path))?;
     state.refresh_models().await;
+    // The models.dev copy is fetched at most daily, apart from the quota
+    // poller so a slow fetch delays nothing; a new copy is applied to the
+    // model listing at once.
+    let catalog = state.clone();
+    let catalog_task = tokio::spawn(async move {
+        loop {
+            if catalog.model_catalog.refresh().await {
+                catalog.refresh_models().await;
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
     let poller = state.clone();
     let task = tokio::spawn(async move {
         // Each account keeps its own schedule: the refresh interval when its
@@ -94,6 +106,7 @@ async fn main() -> Result<()> {
     }
     douane::serve(listener, state.clone(), shutdown()).await?;
     task.abort();
+    catalog_task.abort();
     state.quotas.save().await;
     state.ledger.flush().await;
     Ok(())

@@ -358,8 +358,9 @@ fn effort_capability(thinking: Option<&Value>) -> Option<Value> {
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    // A model known not to reason refuses every effort.
     if levels.is_empty() {
-        return None;
+        return Some(json!(false));
     }
     let mut effort = json!({"levels":levels});
     if let Some(default) = thinking["default"]
@@ -372,7 +373,8 @@ fn effort_capability(thinking: Option<&Value>) -> Option<Value> {
 }
 
 /// A model's effort levels as the Grok CLI lists them: highest first, the
-/// thinking default (or `high`) flagged. Null without levels.
+/// thinking default (or `high`) flagged. Null when the levels are unknown,
+/// empty for a model known not to reason.
 fn reasoning_efforts(thinking: Option<&Value>) -> Option<Value> {
     let thinking = thinking?;
     let levels: Vec<&str> = thinking
@@ -382,7 +384,7 @@ fn reasoning_efforts(thinking: Option<&Value>) -> Option<Value> {
         .filter_map(Value::as_str)
         .collect();
     if levels.is_empty() {
-        return None;
+        return Some(json!([]));
     }
     let default = thinking["default"].as_str().unwrap_or("high");
     Some(

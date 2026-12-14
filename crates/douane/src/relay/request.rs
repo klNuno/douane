@@ -765,11 +765,13 @@ impl RelayRequest {
                 request.remove("prompt_cache_key");
             }
         }
-        // Chat Completions has no `output_config`: a Messages client's effort
-        // reaches a custom endpoint only as the `reasoning_effort` its model
-        // lists.
-        if account.provider == SubscriptionProvider::OpenaiCompatible
-            && from == Dialect::Messages
+        // Chat Completions has no `output_config` or `reasoning` object: a
+        // Messages or Responses client's effort reaches an API-key route as
+        // the `reasoning_effort` its model lists.
+        if matches!(
+            account.provider,
+            SubscriptionProvider::OpenaiCompatible | SubscriptionProvider::OpencodeGo
+        ) && matches!(from, Dialect::Messages | Dialect::Responses)
             && to == Dialect::Chat
         {
             let thinking = state
@@ -783,7 +785,7 @@ impl RelayRequest {
                         && m.route == account.route
                 })
                 .and_then(|m| m.thinking.clone());
-            crate::openai_reasoning::configure(&mut translated, value, thinking.as_ref());
+            crate::openai_reasoning::configure(&mut translated, from, value, thinking.as_ref());
         }
         // Mistral refuses a Chat request past 20 images with a 503 no retry
         // can fix: the oldest images give way to a placeholder instead.

@@ -5,6 +5,7 @@ pub mod clients;
 pub mod endpoint_metadata;
 pub mod ledger;
 pub mod management;
+pub mod models_dev;
 mod openai_reasoning;
 pub mod quota_history;
 pub mod quota_view;

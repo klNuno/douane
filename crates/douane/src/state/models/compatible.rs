@@ -23,8 +23,22 @@ impl AppState {
         let Some(rows) = listing["data"].as_array() else {
             return Discovery::CompatibleUnavailable;
         };
+        let catalog = matches!(account.provider, OpenaiCompatible | OpencodeGo)
+            .then(|| self.model_catalog.index())
+            .flatten();
+        let entry = |id: &str| {
+            catalog
+                .as_deref()
+                .and_then(|index| index.entry(account, id))
+        };
+        // Embedding, moderation, OCR, speech and image models cannot answer a
+        // chat: the row's own fields decide, then the catalog.
         let mut available: Vec<_> = rows
             .iter()
+            .filter(|row| {
+                let id = row["id"].as_str().unwrap_or_default();
+                upstream_chats(row).unwrap_or_else(|| entry(id).is_none_or(|e| e.chat))
+            })
             .filter_map(|row| compatible_model(account.provider, row))
             .collect();
         // Only a Chat endpoint carries reasoning_effort.
@@ -37,6 +51,17 @@ impl AppState {
                 .collect();
             self.reasoning_levels_for(account, base, &probe, &mut available)
                 .await;
+        }
+        // What the listing and the probe did not say comes from the catalog,
+        // for the model's exact upstream id only.
+        let rows: std::collections::HashMap<&str, &Value> = rows
+            .iter()
+            .filter_map(|row| Some((row["id"].as_str()?, row)))
+            .collect();
+        for model in &mut available {
+            if let (Some(entry), Some(row)) = (entry(&model.id), rows.get(model.id.as_str())) {
+                crate::models_dev::enrich(model, row, entry);
+            }
         }
         Discovery::Live(available)
     }
@@ -158,8 +183,34 @@ fn compatible_model(provider: SubscriptionProvider, row: &Value) -> Option<Model
             .or_else(|| row["max_context_length"].as_u64())
             .or_else(|| native.and_then(|v| v["limit"]["context"].as_u64())),
         max_output_tokens: native.and_then(|v| v["limit"]["output"].as_u64()),
-        thinking: row.get("thinking").cloned(),
+        thinking: row
+            .get("thinking")
+            .filter(|thinking| !thinking.is_null())
+            .cloned()
+            .or_else(|| {
+                // A row that says the model does not reason (Mistral's
+                // `capabilities.reasoning: false`) offers no effort at all.
+                (row.pointer("/capabilities/reasoning")
+                    .and_then(Value::as_bool)
+                    == Some(false))
+                .then(|| json!({ "levels": [] }))
+            }),
         metadata: native.map(|v| json!({"muse-code":v})),
         ..Model::default()
     })
+}
+
+/// Whether a listing row says its model answers a chat: Mistral's
+/// `capabilities.completion_chat`, OpenRouter's
+/// `architecture.output_modalities`. `None` when the row does not say.
+fn upstream_chats(row: &Value) -> Option<bool> {
+    if let Some(chat) = row
+        .pointer("/capabilities/completion_chat")
+        .and_then(Value::as_bool)
+    {
+        return Some(chat);
+    }
+    row.pointer("/architecture/output_modalities")
+        .and_then(Value::as_array)
+        .map(|out| out.iter().any(|m| m == "text"))
 }

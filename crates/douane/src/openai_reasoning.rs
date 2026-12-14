@@ -8,6 +8,7 @@
 //! inference, and the levels it reads let a Messages client's effort reach the
 //! upstream as `reasoning_effort`.
 
+use crate::translate::Dialect;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -74,7 +75,8 @@ pub(crate) enum Probe {
     Levels(Vec<String>),
     /// The upstream answered without a list: the model gets no levels.
     Silent,
-    /// No usable answer (network, timeout, 5xx, 429): ask again next refresh.
+    /// No usable answer (network, timeout, 5xx, 429, or a refusal of the key
+    /// rather than of the request): ask again next refresh.
     Retry,
 }
 
@@ -123,6 +125,14 @@ pub(crate) async fn probe(
         if let Some(levels) = parse_supported(&error_message(&text)) {
             return Probe::Levels(levels);
         }
+        // Only an answer about the request itself says the model takes no
+        // effort. A refused key, a spent budget (Mistral's 402
+        // `billing_api_budget_exhausted`) or an unknown model says nothing
+        // about it.
+        if !(status.is_success() || matches!(status.as_u16(), 400 | 422)) {
+            tracing::warn!(model, %status, "reasoning level probe refused");
+            return Probe::Retry;
+        }
     }
     Probe::Silent
 }
@@ -140,15 +150,24 @@ fn error_message(text: &str) -> String {
     text.to_owned()
 }
 
-/// The effort a Messages request asks for. `Some("none")` for thinking
-/// switched off, whatever effort rides along; `None` when it asks for nothing.
-fn requested(original: &Value) -> Option<&str> {
-    if original.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled") {
-        return Some("none");
+/// The effort a Messages or Responses request asks for. `Some("none")` for
+/// Messages thinking switched off, whatever effort rides along; `None` when
+/// it asks for nothing.
+fn requested(original: &Value, from: Dialect) -> Option<&str> {
+    match from {
+        Dialect::Messages => {
+            if original.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled") {
+                return Some("none");
+            }
+            original
+                .pointer("/output_config/effort")
+                .and_then(Value::as_str)
+        }
+        Dialect::Responses => original
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str),
+        _ => None,
     }
-    original
-        .pointer("/output_config/effort")
-        .and_then(Value::as_str)
 }
 
 /// The level sent for `wanted`: itself when listed, otherwise the nearest one
@@ -175,10 +194,16 @@ fn choose(levels: &[String], wanted: &str) -> Option<String> {
         .map(|(_, l)| l.clone())
 }
 
-/// Sets `reasoning_effort` on a Chat request translated from Messages, from
-/// the effort the client asked for and the levels the model lists. A model
-/// without levels, or a request asking for nothing, is left as it was.
-pub(crate) fn configure(translated: &mut Value, original: &Value, thinking: Option<&Value>) {
+/// Sets `reasoning_effort` on a Chat request translated from Messages or
+/// Responses, from the effort the client asked for and the levels the model
+/// lists. An effort with no listed level to stand for it is left out. A model
+/// without levels, or a request asking for nothing, is left as translated.
+pub(crate) fn configure(
+    translated: &mut Value,
+    from: Dialect,
+    original: &Value,
+    thinking: Option<&Value>,
+) {
     let Some(levels) = thinking
         .and_then(|t| t.get("levels"))
         .and_then(Value::as_array)
@@ -190,11 +215,16 @@ pub(crate) fn configure(translated: &mut Value, original: &Value, thinking: Opti
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    let Some(wanted) = requested(original) else {
+    let Some(wanted) = requested(original, from) else {
         return;
     };
-    if let Some(level) = choose(&levels, wanted) {
-        translated["reasoning_effort"] = Value::String(level);
+    match choose(&levels, wanted) {
+        Some(level) => translated["reasoning_effort"] = Value::String(level),
+        None => {
+            if let Some(request) = translated.as_object_mut() {
+                request.remove("reasoning_effort");
+            }
+        }
     }
 }
 
@@ -263,6 +293,7 @@ mod tests {
         let mut out = json!({"model":"m"});
         configure(
             &mut out,
+            Dialect::Messages,
             &json!({"output_config":{"effort":"medium"},"thinking":{"type":"adaptive"}}),
             Some(&thinking),
         );
@@ -271,6 +302,7 @@ mod tests {
         let mut out = json!({"model":"m"});
         configure(
             &mut out,
+            Dialect::Messages,
             &json!({"thinking":{"type":"disabled"}}),
             Some(&thinking),
         );
@@ -279,13 +311,19 @@ mod tests {
         let mut out = json!({"model":"m"});
         configure(
             &mut out,
+            Dialect::Messages,
             &json!({"thinking":{"type":"adaptive"}}),
             Some(&thinking),
         );
         assert_eq!(out, json!({"model":"m"}));
 
         let mut out = json!({"model":"m"});
-        configure(&mut out, &json!({"output_config":{"effort":"max"}}), None);
+        configure(
+            &mut out,
+            Dialect::Messages,
+            &json!({"output_config":{"effort":"max"}}),
+            None,
+        );
         assert_eq!(out, json!({"model":"m"}));
     }
 
@@ -295,6 +333,7 @@ mod tests {
         let mut out = json!({"model":"m"});
         configure(
             &mut out,
+            Dialect::Messages,
             &json!({"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}),
             Some(&thinking),
         );
@@ -303,6 +342,7 @@ mod tests {
         let mut out = json!({"model":"m"});
         configure(
             &mut out,
+            Dialect::Messages,
             &json!({"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}),
             Some(&json!({"levels":["low","high"]})),
         );
@@ -338,6 +378,89 @@ content-length: 1000
             probe(&client, &url, reqwest::header::HeaderMap::new(), "m").await,
             Probe::Retry
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_about_the_request_makes_a_model_silent() {
+        use axum::{Json, http::StatusCode, routing::post};
+        async fn answering(status: u16) -> Probe {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let task = tokio::spawn(async move {
+                let router = axum::Router::new().route(
+                    "/v1/chat/completions",
+                    post(move || async move {
+                        (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(
+                                json!({"object":"error","message":"Monthly API limit reached.",
+                                "type":"billing_api_budget_exhausted"}),
+                            ),
+                        )
+                    }),
+                );
+                axum::serve(listener, router).await.unwrap();
+            });
+            let answer = probe(
+                &reqwest::Client::new(),
+                &url,
+                reqwest::header::HeaderMap::new(),
+                "m",
+            )
+            .await;
+            task.abort();
+            answer
+        }
+        // Mistral's spent budget, a refused key, an unknown model.
+        for status in [401, 402, 403, 404, 408] {
+            assert_eq!(answering(status).await, Probe::Retry, "{status}");
+        }
+        for status in [200, 400, 422] {
+            assert_eq!(answering(status).await, Probe::Silent, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_responses_effort_takes_a_listed_level() {
+        let thinking = json!({"levels":["low","high","max"]});
+        let mut out = json!({"model":"m","reasoning_effort":"medium"});
+        configure(
+            &mut out,
+            Dialect::Responses,
+            &json!({"reasoning":{"effort":"medium"}}),
+            Some(&thinking),
+        );
+        assert_eq!(out["reasoning_effort"], "high");
+        // An effort no level stands for is left out rather than refused.
+        let mut out = json!({"model":"m","reasoning_effort":"none"});
+        configure(
+            &mut out,
+            Dialect::Responses,
+            &json!({"reasoning":{"effort":"none"}}),
+            Some(&thinking),
+        );
+        assert_eq!(out, json!({"model":"m"}));
+        // A model that does not reason gets none.
+        let mut out = json!({"model":"m","reasoning_effort":"high"});
+        configure(
+            &mut out,
+            Dialect::Responses,
+            &json!({"reasoning":{"effort":"high"}}),
+            Some(&json!({"levels":[]})),
+        );
+        assert_eq!(out, json!({"model":"m"}));
+        // Unknown levels: the translated value goes on unchanged.
+        let mut out = json!({"model":"m","reasoning_effort":"medium"});
+        configure(
+            &mut out,
+            Dialect::Responses,
+            &json!({"reasoning":{"effort":"medium"}}),
+            None,
+        );
+        assert_eq!(out["reasoning_effort"], "medium");
     }
 
     #[test]
