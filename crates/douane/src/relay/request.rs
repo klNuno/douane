@@ -787,6 +787,13 @@ impl RelayRequest {
                 .and_then(|m| m.thinking.clone());
             crate::openai_reasoning::configure(&mut translated, from, value, thinking.as_ref());
         }
+        // OpenRouter picks its providers from a suffix on the model id: the
+        // tier the client asks for leaves the body and names the variant.
+        if account.provider == SubscriptionProvider::OpenaiCompatible
+            && crate::openrouter::api(&url)
+        {
+            crate::openrouter::apply_speed(&mut translated, value, from);
+        }
         // Mistral refuses a Chat request past 20 images with a 503 no retry
         // can fix: the oldest images give way to a placeholder instead.
         if account.provider == SubscriptionProvider::OpenaiCompatible && to == Dialect::Chat {

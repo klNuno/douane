@@ -33,11 +33,13 @@ impl AppState {
         };
         // Embedding, moderation, OCR, speech and image models cannot answer a
         // chat: the row's own fields decide, then the catalog.
+        let openrouter = account.provider == OpenaiCompatible && crate::openrouter::api(base);
         let mut available: Vec<_> = rows
             .iter()
             .filter(|row| {
                 let id = row["id"].as_str().unwrap_or_default();
-                upstream_chats(row).unwrap_or_else(|| entry(id).is_none_or(|e| e.chat))
+                (!openrouter || crate::openrouter::chat_row(id))
+                    && upstream_chats(row).unwrap_or_else(|| entry(id).is_none_or(|e| e.chat))
             })
             .filter_map(|row| compatible_model(account.provider, row))
             .collect();
@@ -61,6 +63,9 @@ impl AppState {
         for model in &mut available {
             if let (Some(entry), Some(row)) = (entry(&model.id), rows.get(model.id.as_str())) {
                 crate::models_dev::enrich(model, row, entry);
+            }
+            if let Some(speed) = crate::openrouter::speed(&model.id).filter(|_| openrouter) {
+                model.capabilities.get_or_insert_default().speed = Some(speed);
             }
         }
         Discovery::Live(available)

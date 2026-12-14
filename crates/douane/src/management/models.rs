@@ -280,7 +280,13 @@ fn project_capabilities(row: &mut Value, model: &Model, codex: Option<&CodexEntr
                 .filter(|option| {
                     option.id != "standard" && speed.default.as_ref() != Some(&option.id)
                 })
-                .map(|option| json!({"id":option.id,"name":option.label}))
+                .map(|option| {
+                    let mut tier = json!({"id":option.id,"name":option.label});
+                    if let Some(description) = &option.description {
+                        tier["description"] = json!(description);
+                    }
+                    tier
+                })
                 .collect();
             if !tiers.is_empty() {
                 row["service_tiers"] = json!(tiers);
@@ -344,6 +350,7 @@ fn codex_speed(native: &serde_json::Map<String, Value>) -> Option<SpeedCapabilit
                     .or_else(|| tier["label"].as_str())
                     .map(str::to_owned)
                     .unwrap_or_else(|| speed_label(id)),
+                description: None,
             });
         }
     }
@@ -355,6 +362,7 @@ fn codex_speed(native: &serde_json::Map<String, Value>) -> Option<SpeedCapabilit
             SpeedOption {
                 id: id.to_owned(),
                 label: speed_label(id),
+                description: None,
             },
         );
     }

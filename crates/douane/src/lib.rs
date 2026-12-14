@@ -7,6 +7,7 @@ pub mod ledger;
 pub mod management;
 pub mod models_dev;
 mod openai_reasoning;
+mod openrouter;
 pub mod quota_history;
 pub mod quota_view;
 mod refusal;

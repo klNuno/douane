@@ -78,6 +78,8 @@ pub struct SpeedCapability {
 pub struct SpeedOption {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 fn yes() -> bool {
