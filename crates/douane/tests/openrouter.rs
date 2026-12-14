@@ -51,17 +51,26 @@ struct Gateway {
 
 impl Gateway {
     async fn new() -> Self {
+        Self::with(true, json!({})).await
+    }
+
+    /// `listing` false makes `/models` answer 404; `extra` joins the
+    /// account's import.
+    async fn with(listing: bool, extra: Value) -> Self {
         let seen = Seen::default();
         let upstream = serve(
             Router::new()
                 .route(
                     "/api/v1/models",
-                    get(|| async {
-                        Json(json!({"data":[
+                    get(move || async move {
+                        if !listing {
+                            return Err(axum::http::StatusCode::NOT_FOUND);
+                        }
+                        Ok(Json(json!({"data":[
                             row("vendor/model"),
                             row("vendor/model:free"),
                             row("vendor/model:batch"),
-                        ]}))
+                        ]})))
                     }),
                 )
                 .route(
@@ -99,16 +108,13 @@ impl Gateway {
                 ..Default::default()
             })
             .unwrap();
-        state
-            .accounts
-            .import(
-                json!({"type":"openai_compatible","route":"openrouter",
-                    "base_url":format!("http://openrouter.ai:{}/api/v1", address.port()),
-                    "api_key":"fixture-key","dialect":"chat"}),
-                None,
-            )
-            .await
-            .unwrap();
+        let mut account = json!({"type":"openai_compatible","route":"openrouter",
+            "base_url":format!("http://openrouter.ai:{}/api/v1", address.port()),
+            "api_key":"fixture-key","dialect":"chat"});
+        for (key, value) in extra.as_object().unwrap() {
+            account[key] = value.clone();
+        }
+        state.accounts.import(account, None).await.unwrap();
         state.refresh_models().await;
         let server = serve(douane::router(state.clone())).await;
         let client = reqwest::Client::builder()
@@ -164,7 +170,20 @@ impl Gateway {
 #[tokio::test]
 async fn base_chat_rows_offer_provider_sorting_and_batch_rows_leave() {
     let gateway = Gateway::new().await;
-    let rows = gateway.rows().await;
+    assert_sorted_rows(gateway.rows().await);
+}
+
+#[tokio::test]
+async fn named_models_without_a_listing_get_the_same_rows() {
+    let gateway = Gateway::with(
+        false,
+        json!({"models":["vendor/model", "vendor/model:free", "vendor/model:batch"]}),
+    )
+    .await;
+    assert_sorted_rows(gateway.rows().await);
+}
+
+fn assert_sorted_rows(rows: Vec<Value>) {
     let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
     assert_eq!(
         ids,
@@ -209,6 +228,9 @@ async fn a_chat_completions_tier_becomes_the_model_suffix() {
         (Some("fast"), "vendor/model:nitro"),
         (Some("flex"), "vendor/model:floor"),
         (None, "vendor/model"),
+        // Tiers OpenRouter does not take leave without a suffix.
+        (Some("standard"), "vendor/model"),
+        (Some("ultrafast"), "vendor/model"),
     ] {
         let sent = gateway.sent("/v1/chat/completions", chat(tier)).await;
         assert_eq!(sent["model"], model, "{tier:?}");

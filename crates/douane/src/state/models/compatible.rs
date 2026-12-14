@@ -5,15 +5,7 @@ use super::{
 impl AppState {
     pub(super) async fn compatible_models(&self, account: &AccountCredential) -> Discovery {
         use SubscriptionProvider::*;
-        let base = account
-            .base_url
-            .as_deref()
-            .unwrap_or(match account.provider {
-                Meta => crate::subscriptions::meta::API,
-                OpencodeGo => "https://opencode.ai/zen/go/v1",
-                Qwen => "https://portal.qwen.ai/v1",
-                _ => "",
-            });
+        let base = listing_base(account);
         if base.is_empty() {
             return Discovery::Bundled;
         }
@@ -33,13 +25,11 @@ impl AppState {
         };
         // Embedding, moderation, OCR, speech and image models cannot answer a
         // chat: the row's own fields decide, then the catalog.
-        let openrouter = account.provider == OpenaiCompatible && crate::openrouter::api(base);
         let mut available: Vec<_> = rows
             .iter()
             .filter(|row| {
                 let id = row["id"].as_str().unwrap_or_default();
-                (!openrouter || crate::openrouter::chat_row(id))
-                    && upstream_chats(row).unwrap_or_else(|| entry(id).is_none_or(|e| e.chat))
+                upstream_chats(row).unwrap_or_else(|| entry(id).is_none_or(|e| e.chat))
             })
             .filter_map(|row| compatible_model(account.provider, row))
             .collect();
@@ -64,10 +54,8 @@ impl AppState {
             if let (Some(entry), Some(row)) = (entry(&model.id), rows.get(model.id.as_str())) {
                 crate::models_dev::enrich(model, row, entry);
             }
-            if let Some(speed) = crate::openrouter::speed(&model.id).filter(|_| openrouter) {
-                model.capabilities.get_or_insert_default().speed = Some(speed);
-            }
         }
+        crate::openrouter::shape_rows(account, base, &mut available);
         Discovery::Live(available)
     }
 
@@ -171,10 +159,12 @@ impl AppState {
 
 impl AppState {
     /// The rows a custom endpoint or OpenCode Go serves without a live
-    /// listing take the same catalog facts: a model that cannot chat leaves,
-    /// and only the fields still missing are filled.
+    /// listing take the same facts as a listing: the OpenRouter row rules,
+    /// then the catalog, where a model that cannot chat leaves and only the
+    /// fields still missing are filled.
     pub(super) fn with_catalog_facts(&self, account: &AccountCredential, models: &mut Vec<Model>) {
         use SubscriptionProvider::*;
+        crate::openrouter::shape_rows(account, listing_base(account), models);
         let Some(index) = matches!(account.provider, OpenaiCompatible | OpencodeGo)
             .then(|| self.model_catalog.index())
             .flatten()
@@ -188,6 +178,20 @@ impl AppState {
             }
         }
     }
+}
+
+/// The API base the model listing reads; empty for a provider without one.
+fn listing_base(account: &AccountCredential) -> &str {
+    use SubscriptionProvider::*;
+    account
+        .base_url
+        .as_deref()
+        .unwrap_or(match account.provider {
+            Meta => crate::subscriptions::meta::API,
+            OpencodeGo => "https://opencode.ai/zen/go/v1",
+            Qwen => "https://portal.qwen.ai/v1",
+            _ => "",
+        })
 }
 
 fn listing_headers(account: &AccountCredential) -> axum::http::HeaderMap {

@@ -12,7 +12,8 @@
 //! advertise is ignored.
 
 use crate::{
-    state::{SpeedCapability, SpeedOption},
+    state::{Model, SpeedCapability, SpeedOption},
+    subscriptions::{AccountCredential, SubscriptionProvider},
     translate::Dialect,
 };
 use serde_json::Value;
@@ -59,12 +60,17 @@ pub(crate) fn speed(id: &str) -> Option<SpeedCapability> {
     })
 }
 
-/// The suffix for the tier `original` asks for, if it names a known one.
-fn suffix(original: &Value, from: Dialect) -> Option<&'static str> {
-    let tier = match from {
+/// The tier field a request carries: `speed` in Messages, `service_tier`
+/// elsewhere.
+fn tier(original: &Value, from: Dialect) -> Option<&str> {
+    match from {
         Dialect::Messages => original["speed"].as_str(),
         _ => original["service_tier"].as_str(),
-    }?;
+    }
+}
+
+/// The suffix for a tier OpenRouter sorts by.
+fn suffix(tier: &str) -> Option<&'static str> {
     match tier {
         "priority" | "fast" => Some(":nitro"),
         "flex" => Some(":floor"),
@@ -73,17 +79,37 @@ fn suffix(original: &Value, from: Dialect) -> Option<&'static str> {
 }
 
 /// Moves the tier a request asks for from its body to its upstream model
-/// id. A request without a known tier goes out unchanged.
+/// id. A request without a tier goes out unchanged; a tier OpenRouter does
+/// not sort by (`standard`, `ultrafast`, `auto`) leaves the body and the
+/// model keeps its id.
 pub(crate) fn apply_speed(translated: &mut Value, original: &Value, from: Dialect) {
-    let Some(suffix) = suffix(original, from) else {
+    let Some(tier) = tier(original, from) else {
         return;
     };
     if let Some(body) = translated.as_object_mut() {
         body.remove("service_tier");
         body.remove("speed");
     }
+    let Some(suffix) = suffix(tier) else {
+        return;
+    };
     if let Some(model) = translated["model"].as_str().filter(|m| base_model(m)) {
         translated["model"] = Value::String(format!("{model}{suffix}"));
+    }
+}
+
+/// Applies the OpenRouter row rules to the rows of `account`: `:batch`
+/// rows leave and base rows advertise provider sorting. Both the live
+/// listing and the named models served without one go through here.
+pub(crate) fn shape_rows(account: &AccountCredential, base: &str, models: &mut Vec<Model>) {
+    if account.provider != SubscriptionProvider::OpenaiCompatible || !api(base) {
+        return;
+    }
+    models.retain(|model| chat_row(&model.id));
+    for model in models {
+        if let Some(speed) = speed(&model.id) {
+            model.capabilities.get_or_insert_default().speed = Some(speed);
+        }
     }
 }
 
@@ -109,12 +135,16 @@ mod tests {
             apply_speed(&mut out, &original, from);
             assert_eq!(out, json!({"model":model}), "{original}");
         }
-        // No tier, or one it does not know: unchanged.
-        for original in [json!({}), json!({"service_tier":"auto"})] {
-            let mut out = json!({"model":"m","service_tier":original["service_tier"]});
-            let before = out.clone();
+        // No tier: unchanged.
+        let mut out = json!({"model":"m","temperature":1});
+        apply_speed(&mut out, &json!({}), Dialect::Chat);
+        assert_eq!(out, json!({"model":"m","temperature":1}));
+        // A tier it does not know leaves the body, the model keeps its id.
+        for tier in ["standard", "ultrafast", "auto"] {
+            let original = json!({ "service_tier": tier });
+            let mut out = json!({"model":"m","service_tier":tier});
             apply_speed(&mut out, &original, Dialect::Chat);
-            assert_eq!(out, before);
+            assert_eq!(out, json!({"model":"m"}), "{tier}");
         }
         // A variant takes no second suffix; the tier field still leaves.
         let mut out = json!({"model":"m:free","service_tier":"priority"});
