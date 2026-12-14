@@ -318,6 +318,46 @@ async fn a_compatible_endpoint_takes_efforts_limits_and_names_from_the_catalog()
 }
 
 #[tokio::test]
+async fn the_listing_limit_wins_and_an_unlisted_endpoint_still_takes_catalog_facts() {
+    // OpenRouter names its output cap under `top_provider`, others at the
+    // top level: either one beats the catalog's 4096.
+    let (server, _upstream) = upstream(vec![
+        json!({"id":"codestral-latest","max_output_tokens":768}),
+        json!({"id":"mistral-large-latest","top_provider":{"max_completion_tokens":1024}}),
+    ])
+    .await;
+    let gateway = Gateway::new(
+        endpoint(&server.url),
+        Some(catalog(&format!("{}/v1/", server.url))),
+    )
+    .await;
+    assert_eq!(
+        gateway.row("mistral/codestral-latest").await["max_output_tokens"],
+        768
+    );
+    assert_eq!(
+        gateway.row("mistral/mistral-large-latest").await["max_output_tokens"],
+        1024
+    );
+
+    // An endpoint without a listing serves the models its account names:
+    // they take the catalog's facts, and one that cannot chat leaves.
+    let unlisted = serve(Router::new()).await;
+    let mut account = endpoint(&unlisted.url);
+    account["models"] = json!(["deepseek-v4-1-flash-1017", "voxtral-mini-tts-latest"]);
+    let gateway = Gateway::new(account, Some(catalog(&format!("{}/v1", unlisted.url)))).await;
+    let rows = gateway.rows().await;
+    let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+    assert_eq!(ids, ["mistral/deepseek-v4-1-flash-1017"]);
+    assert_eq!(rows[0]["name"], "DeepSeek V4.1 Flash");
+    assert_eq!(rows[0]["max_output_tokens"], 128000);
+    assert_eq!(
+        rows[0]["thinking"]["levels"],
+        json!(["none", "low", "high", "max"])
+    );
+}
+
+#[tokio::test]
 async fn without_a_catalog_only_rows_that_cannot_chat_leave() {
     let (server, _upstream) = upstream(mistral_rows()).await;
     let gateway = Gateway::new(endpoint(&server.url), None).await;

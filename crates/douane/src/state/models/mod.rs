@@ -307,10 +307,9 @@ impl AppState {
             Discovery::NativeUnavailable => (self.native_fallback(account, previous), true),
             Discovery::CompatibleUnavailable => {
                 tracing::warn!(pool = %account.pool(), "model listing unavailable, keeping the previous catalog");
-                (
-                    compatible_fallback(account, previous),
-                    account.models.is_empty(),
-                )
+                let mut kept = compatible_fallback(account, previous);
+                self.with_catalog_facts(account, &mut kept);
+                (kept, account.models.is_empty())
             }
         };
         // A fallback or explicit list is also account-specific.

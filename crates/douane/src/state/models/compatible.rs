@@ -169,6 +169,27 @@ impl AppState {
     }
 }
 
+impl AppState {
+    /// The rows a custom endpoint or OpenCode Go serves without a live
+    /// listing take the same catalog facts: a model that cannot chat leaves,
+    /// and only the fields still missing are filled.
+    pub(super) fn with_catalog_facts(&self, account: &AccountCredential, models: &mut Vec<Model>) {
+        use SubscriptionProvider::*;
+        let Some(index) = matches!(account.provider, OpenaiCompatible | OpencodeGo)
+            .then(|| self.model_catalog.index())
+            .flatten()
+        else {
+            return;
+        };
+        models.retain(|model| index.entry(account, &model.id).is_none_or(|e| e.chat));
+        for model in models {
+            if let Some(entry) = index.entry(account, &model.id) {
+                crate::models_dev::enrich(model, &Value::Null, entry);
+            }
+        }
+    }
+}
+
 fn listing_headers(account: &AccountCredential) -> axum::http::HeaderMap {
     crate::relay::upstream_headers(account, &axum::http::HeaderMap::new())
 }
@@ -187,7 +208,11 @@ fn compatible_model(provider: SubscriptionProvider, row: &Value) -> Option<Model
             .or_else(|| row["context_window"].as_u64())
             .or_else(|| row["max_context_length"].as_u64())
             .or_else(|| native.and_then(|v| v["limit"]["context"].as_u64())),
-        max_output_tokens: native.and_then(|v| v["limit"]["output"].as_u64()),
+        max_output_tokens: row["max_output_tokens"]
+            .as_u64()
+            .or_else(|| row["max_completion_tokens"].as_u64())
+            .or_else(|| row["top_provider"]["max_completion_tokens"].as_u64())
+            .or_else(|| native.and_then(|v| v["limit"]["output"].as_u64())),
         thinking: row
             .get("thinking")
             .filter(|thinking| !thinking.is_null())
