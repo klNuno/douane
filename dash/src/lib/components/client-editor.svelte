@@ -63,7 +63,7 @@
 					{#each pools as pool (pool.id)}
 						{@const whole = chosenPools.includes(pool.id)}
 						<div class="pool">
-							<label class="pool-row" title={t('clients.wholePool', { pool: pool.name })}><input type="checkbox" checked={whole} onchange={() => togglePool(pool.id)}/><ProviderMark provider={pool.provider} size={20}/><strong>{pool.name}</strong></label>
+							<label class="pool-row" title={t('clients.wholePool', { pool: pool.name })}><input type="checkbox" checked={whole} onchange={() => togglePool(pool.id)}/><ProviderMark provider={pool.mark} size={20}/><strong>{pool.name}</strong></label>
 							<div class="account-chips">{#each pool.accounts as account (account.id)}{@const on = whole || chosenAccounts.includes(account.id)}<button type="button" class={['chip', on && 'on']} aria-pressed={on} disabled={whole} onclick={() => toggleAccount(account.id)}>{privateLabel(account.name)}</button>{/each}</div>
 						</div>
 					{/each}
@@ -76,7 +76,7 @@
 				<div class="share-list">
 					{#each reachable as pool (pool.id)}
 						<div class="share-group">
-							<div class="share-row pool-default"><span class="share-pool"><ProviderMark provider={pool.provider} size={22}/>{pool.name}</span><label class="share-input"><input bind:value={shares[pool.id]} inputmode="decimal" placeholder="0" aria-label={t('clients.shareOf', { pool: pool.name })}/>%</label><span class="share-common">{t('clients.providerDefault')}</span></div>
+							<div class="share-row pool-default"><span class="share-pool"><ProviderMark provider={pool.mark} size={22}/>{pool.name}</span><label class="share-input"><input bind:value={shares[pool.id]} inputmode="decimal" placeholder="0" aria-label={t('clients.shareOf', { pool: pool.name })}/>%</label><span class="share-common">{t('clients.providerDefault')}</span></div>
 							{#each pool.accounts.filter(allowed) as account (account.id)}
 								{@const total = assigned(account)}
 								{@const competing = total > 100 + 1e-9}

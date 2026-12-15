@@ -11,7 +11,7 @@
 	import { copyText } from '$lib/clipboard';
 	import { ageLabel, formatCount, pools, providerName, type Account, type Model, type ModelListing } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
-	type Group = { id: string; provider: string; name: string; models: Model[] };
+	type Group = { id: string; provider: string; mark: string; name: string; models: Model[] };
 	let { models, listings = {}, accounts, busy, navigate, toggleModel, setModels, refreshModels }: { models: Model[]; listings?: Record<string, ModelListing>; accounts: Account[]; busy: string; navigate: (screen: string) => void; toggleModel: (model: Model) => void; setModels: (ids: string[], enabled: boolean) => void; refreshModels: (pool?: string) => void } = $props();
 	const storageKey = 'douane-models-open';
 	let search = $state('');
@@ -21,10 +21,10 @@
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 	// Every pool with an account or a model, by name.
 	let groups = $derived.by(() => {
-		const byId = new Map<string, Group>(pools(accounts).map(pool => [pool.id, { id: pool.id, provider: pool.provider, name: pool.name, models: [] }]));
+		const byId = new Map<string, Group>(pools(accounts).map(pool => [pool.id, { id: pool.id, provider: pool.provider, mark: pool.mark, name: pool.name, models: [] }]));
 		for (const model of models) {
 			const id = model.route || model.provider;
-			const group = byId.get(id) ?? { id, provider: model.provider, name: model.route ?? providerName(model.provider), models: [] };
+			const group = byId.get(id) ?? { id, provider: model.provider, mark: model.provider, name: model.route ?? providerName(model.provider), models: [] };
 			group.models.push(model);
 			byId.set(id, group);
 		}
@@ -84,7 +84,7 @@
 				<header class="group-head">
 					<button class="group-toggle" aria-expanded={expanded} aria-controls="models-{group.id}" onclick={() => toggle(group.id)}>
 						<ChevronRight size={18} class="chevron"/>
-						<ProviderMark provider={group.provider} size={26}/>
+						<ProviderMark provider={group.mark} size={26}/>
 						<h2>{group.name}</h2>
 						<span class="group-count">{t('models.enabledCount', { enabled, count: group.models.length })}</span>
 					</button>

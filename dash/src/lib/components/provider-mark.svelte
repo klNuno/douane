@@ -11,8 +11,10 @@
 	import qwen from '$lib/assets/providers/qwen.svg';
 	import copilot from '$lib/assets/providers/copilot.svg';
 	import meta from '$lib/assets/providers/meta.svg';
+	import mistral from '$lib/assets/providers/mistral.svg';
+	import openrouter from '$lib/assets/providers/openrouter.svg';
 	let { provider, size = 20 }: { provider: string; size?: number } = $props();
-	const logos: Record<string,string> = { claude,codex,openai,opencode_go:go,opencode:go,xai,grok:xai,antigravity,gemini,google:gemini,kimi,qwen,copilot,meta };
+	const logos: Record<string,string> = { claude,codex,openai,opencode_go:go,opencode:go,xai,grok:xai,antigravity,gemini,google:gemini,kimi,qwen,copilot,meta,mistral,openrouter };
 	let logo = $derived(logos[provider]);
 </script>
 

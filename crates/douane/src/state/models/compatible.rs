@@ -236,7 +236,8 @@ fn compatible_model(provider: SubscriptionProvider, row: &Value) -> Option<Model
 
 /// Whether a listing row says its model answers a chat: Mistral's
 /// `capabilities.completion_chat`, OpenRouter's
-/// `architecture.output_modalities`. `None` when the row does not say.
+/// `architecture.output_modalities`, OpenCode Go's `modalities.output`.
+/// `None` when the row does not say.
 fn upstream_chats(row: &Value) -> Option<bool> {
     if let Some(chat) = row
         .pointer("/capabilities/completion_chat")
@@ -245,6 +246,7 @@ fn upstream_chats(row: &Value) -> Option<bool> {
         return Some(chat);
     }
     row.pointer("/architecture/output_modalities")
+        .or_else(|| row.pointer("/modalities/output"))
         .and_then(Value::as_array)
         .map(|out| out.iter().any(|m| m == "text"))
 }

@@ -154,12 +154,15 @@ impl AccountStore {
         if let Some(key) = api_key {
             account.access_token = key;
         }
-        if account.access_token != current.access_token || account.base_url != current.base_url {
-            account.endpoint_revision = rand::random();
-        }
-        if account.endpoint_revision != current.endpoint_revision
+        // Metadata picks what Mistral bills, so a reading under the old
+        // metadata may describe another budget.
+        if account.access_token != current.access_token
+            || account.base_url != current.base_url
             || account.metadata != current.metadata
         {
+            account.endpoint_revision = rand::random();
+        }
+        if account.endpoint_revision != current.endpoint_revision {
             account.budget_revision = rand::random();
             account.quota.refusals.clear();
             account.quota.set_error(None);

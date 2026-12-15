@@ -844,6 +844,7 @@ async fn compatible_quota_does_not_persist_a_key_balance() {
             .parse(
                 &json!({"available": 7, "unit": "usd"}),
                 time::OffsetDateTime::now_utc(),
+                false,
             )
             .unwrap()
             .credits,
@@ -899,6 +900,48 @@ async fn compatible_quota_drops_old_balance_and_backoff_on_key_rotation() {
 }
 
 #[tokio::test]
+async fn compatible_quota_drops_the_other_budget_when_call_type_changes() {
+    // Mistral bills a key by its `call_type` metadata, so a reading taken
+    // before the change describes the other budget.
+    let (_directory, store, service, id) = billing_fixture().await;
+    let old = store.get(&id).await.unwrap();
+    service
+        .complete_refresh(
+            &id,
+            &old,
+            Err(SubscriptionError::Upstream(503)),
+            Trigger::Manual,
+        )
+        .await
+        .unwrap();
+    store
+        .update_endpoint(
+            &id,
+            super::super::EndpointPatch {
+                metadata: Some([("call_type".into(), "main_call".into())].into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .complete_refresh(
+                &id,
+                &old,
+                Err(SubscriptionError::Upstream(503)),
+                Trigger::Manual
+            )
+            .await,
+        Err(SubscriptionError::NotFound)
+    ));
+    assert!(
+        service.refresh_background(&id).await.is_some(),
+        "the old budget delayed a read for the new one"
+    );
+}
+
+#[tokio::test]
 async fn compatible_quota_reads_only_documented_billing_endpoints() {
     use axum::{
         Json, Router,
@@ -933,19 +976,29 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
             get(move |headers: HeaderMap| {
                 let forbidden = forbid_vibe.load(Ordering::Relaxed);
                 async move {
-                    let budget = match headers["authorization"].to_str().unwrap() {
+                    // The workspace answers both allowances to every key:
+                    // the key's own billing picks the one it spends.
+                    match headers["authorization"].to_str().unwrap() {
                         "Bearer fixture-mistral-vibe" if forbidden => {
                             return StatusCode::FORBIDDEN.into_response();
                         }
-                        "Bearer fixture-mistral-vibe" => json!({
+                        "Bearer fixture-mistral-vibe" | "Bearer fixture-mistral-studio" => {}
+                        _ => panic!("unexpected fixture key"),
+                    }
+                    Json(json!({
+                        "vibe_budget": {
                             "initial_budget": 20,
                             "usage_percentage": 37.5,
                             "reset_at": "2026-12-01T00:00:00Z"
-                        }),
-                        "Bearer fixture-mistral-studio" => Value::Null,
-                        _ => panic!("unexpected fixture key"),
-                    };
-                    Json(json!({"vibe_budget": budget})).into_response()
+                        },
+                        "api_budget": {
+                            "initial_budget": 50,
+                            "usage_percentage": 10,
+                            "currency": "EUR",
+                            "reset_at": "2026-12-01T00:00:00Z"
+                        }
+                    }))
+                    .into_response()
                 }
             }),
         );
@@ -975,6 +1028,19 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
             )
             .await
             .unwrap();
+        // Mistral bills a request carrying `call_type` to Vibe Code.
+        if name == "mistral-vibe" {
+            store
+                .update_endpoint(
+                    &account.id,
+                    super::super::EndpointPatch {
+                        metadata: Some([("call_type".into(), "main_call".into())].into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
         assert_eq!(QuotaService::supports(&account), supported);
         let now = time::OffsetDateTime::now_utc();
         assert_eq!(
@@ -1053,8 +1119,17 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                 assert!(service.get(&account.id).await.unwrap().windows.is_empty());
             }
             "mistral-studio" => {
-                assert!(first.credits.is_empty());
-                assert!(first.windows.is_empty());
+                // An API key spends the API budget, not the Vibe allowance.
+                assert_eq!(first.windows.len(), 1, "{:?}", first.windows);
+                let budget = &first.windows[0];
+                assert_eq!(budget.id, "mistral-api-monthly");
+                assert_eq!(budget.label, "API monthly budget");
+                assert_eq!(budget.remaining_percent, Some(90.0));
+                assert_eq!(budget.reset_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+                assert_eq!(first.credits.len(), 1);
+                assert_eq!(first.credits[0].unit, "EUR");
+                assert_eq!(first.credits[0].remaining, Some(45.0));
+                assert_eq!(first.credits[0].limit, Some(50.0));
             }
             _ => unreachable!(),
         }

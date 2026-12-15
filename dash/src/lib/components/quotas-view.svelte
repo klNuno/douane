@@ -8,7 +8,7 @@
 	import PrivateEmail from './private-email.svelte';
 	import AccountResets from './account-resets.svelte';
 	import EmptyState from './empty-state.svelte';
-	import { providerName, formatDate, resetLabel, creditValue, usageLabel, privateLabel, accountStatus, accountWarning, type Account, type Quota, type Settings, type Provider, type HistorySeries, management } from '$lib/management';
+	import { accountMark, providerName, formatDate, resetLabel, creditValue, usageLabel, privateLabel, accountStatus, accountWarning, type Account, type Quota, type Settings, type Provider, type HistorySeries, management } from '$lib/management';
 	import { addDays, day, midnight } from '$lib/pool-format';
 	import { historyRequests } from '$lib/pool';
 	import { t } from '$lib/i18n.svelte';
@@ -114,7 +114,7 @@
 						{@const subscription = quota?.subscription ?? account.subscription}
 						{@const credits = shownCredits(quota)}
 						<article class="quota-row" class:disabled-row={!account.enabled}>
-							<div class="account-identity"><h3 class="account-title">{privateLabel(account.name)}</h3>{#if subscription?.label || account.plan}<p class="account-plan">{subscription?.label ?? account.plan}</p>{/if}{#if account.email}<PrivateEmail email={account.email}/>{/if}<AccountResets {account} {busy} updated={resetUpdated}/></div>
+							<div class="account-identity"><h3 class="account-title">{#if accountMark(account) !== account.provider}<ProviderMark provider={accountMark(account)} size={18}/>{/if}{privateLabel(account.name)}</h3>{#if subscription?.label || account.plan}<p class="account-plan">{subscription?.label ?? account.plan}</p>{/if}{#if account.email}<PrivateEmail email={account.email}/>{/if}<AccountResets {account} {busy} updated={resetUpdated}/></div>
 							<div class="quota-details">
 								{#if quota?.verification_required}<p class="verification-needed">{t('quotas.googleVerify')} <a href="#accounts">{t('nav.accounts')}</a></p>{/if}
 								<div class="quota-windows">{#if quota?.windows.length}{#each quota.windows as window (window.id)}<div class="quota-window"><QuotaMeter value={window.remaining_percent} label={usageLabel(window.label)}/><p class="reset-date" title={window.reset_at ? t('quotas.resetAt', { date: formatDate(window.reset_at) }) : undefined}><RefreshCw size={16}/>{resetLabel(window.reset_at)}</p></div>{/each}{:else if !quota?.verification_required && (quota?.error || !credits.length)}<p class="quota-unavailable">{quota?.error ? privateLabel(quota.error) : t('quotas.notReported')}</p>{/if}</div>
@@ -174,6 +174,7 @@
 	.credit-window strong>span { font-weight: 400; }
 	.credit-window>p { margin: 8px 0 0; color: var(--muted); font-size: 15px; }
 	@media(max-width:1250px) { .quota-row { grid-template-columns: minmax(190px,.7fr) minmax(260px,1.3fr); gap: 22px; }.account-state { grid-column: 1/-1; margin-top: -8px; } }
+	.account-title :global(.provider-mark) { display: inline-flex; margin-right: 7px; vertical-align: -3px; }
 	.account-title { font-size: 17px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
 	@media(max-width:650px) { .quota-filters { gap: 6px; }.quota-filters select { width: 120px; padding: 0 8px; }.provider-groups { gap: 24px; }.provider-heading h2 { font-size: 22px; }.quota-row { grid-template-columns: 1fr; gap: 18px; padding: 18px; }.quota-windows { grid-template-columns: 1fr; gap: 20px; }.account-state { grid-column: auto; justify-content: flex-start; margin-top: 0; }.credit-window>div { flex-wrap: wrap; } }
 </style>

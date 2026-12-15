@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 pub(super) enum BillingApi {
     OpenRouter,
     Refuseless,
-    MistralVibe,
+    Mistral,
 }
 
 impl BillingApi {
@@ -24,7 +24,7 @@ impl BillingApi {
         match (url.host_str()?, url.path().trim_end_matches('/')) {
             ("openrouter.ai", "/api/v1") => Some(Self::OpenRouter),
             ("api.refuseless.com", "/v1") => Some(Self::Refuseless),
-            ("api.mistral.ai", "/v1") => Some(Self::MistralVibe),
+            ("api.mistral.ai", "/v1") => Some(Self::Mistral),
             _ => None,
         }
     }
@@ -33,7 +33,7 @@ impl BillingApi {
         match self {
             Self::OpenRouter => "https://openrouter.ai/api/v1/key",
             Self::Refuseless => "https://api.refuseless.com/v1/credits",
-            Self::MistralVibe => "https://api.mistral.ai/v1/billing/budget",
+            Self::Mistral => "https://api.mistral.ai/v1/billing/budget",
         }
     }
 
@@ -42,19 +42,22 @@ impl BillingApi {
         match self {
             Self::OpenRouter => "OpenRouter",
             Self::Refuseless => "Refuseless",
-            Self::MistralVibe => "Mistral",
+            Self::Mistral => "Mistral",
         }
     }
 
+    /// `vibe` says the key's requests carry `metadata.call_type`, so Mistral
+    /// bills them to the Vibe Code allowance rather than the API budget.
     pub(super) fn parse(
         self,
         response: &Value,
         observed: OffsetDateTime,
+        vibe: bool,
     ) -> Result<Billing, SubscriptionError> {
         let credits = match self {
             Self::OpenRouter => openrouter(&response["data"], observed)?,
             Self::Refuseless => refuseless(response)?,
-            Self::MistralVibe => mistral_vibe(response)?,
+            Self::Mistral => mistral(response, vibe)?,
         };
         Ok(Billing::from(credits))
     }
@@ -266,14 +269,14 @@ fn refuseless(response: &Value) -> Result<Vec<QuotaCredits>, SubscriptionError> 
     Ok(credits)
 }
 
-fn mistral_vibe(response: &Value) -> Result<Vec<QuotaCredits>, SubscriptionError> {
+/// Mistral answers the workspace's Vibe Code allowance and API budget to
+/// every key; a key shows the one its requests spend.
+fn mistral(response: &Value, vibe: bool) -> Result<Vec<QuotaCredits>, SubscriptionError> {
     let response = response
         .as_object()
         .ok_or(SubscriptionError::InvalidResponse)?;
-    let Some(budget) = response
-        .get("vibe_budget")
-        .filter(|budget| !budget.is_null())
-    else {
+    let field = if vibe { "vibe_budget" } else { "api_budget" };
+    let Some(budget) = response.get(field).filter(|budget| !budget.is_null()) else {
         return Ok(vec![]);
     };
     let initial = budget["initial_budget"]
@@ -285,19 +288,36 @@ fn mistral_vibe(response: &Value) -> Result<Vec<QuotaCredits>, SubscriptionError
     let used = budget["usage_percentage"]
         .as_f64()
         .ok_or(SubscriptionError::InvalidResponse)?
-        .max(0.0);
-    let mut entry = credit(
-        "mistral-vibe-monthly",
-        "Vibe Code monthly quota",
-        "%",
-        Some((100.0 - used).max(0.0)),
-    );
-    entry.used = Some(used.min(100.0));
-    entry.limit = Some(100.0);
-    entry.reset_at = budget["reset_at"]
+        .clamp(0.0, 100.0);
+    let reset_at = budget["reset_at"]
         .as_str()
         .and_then(parse_timestamp)
         .map(timestamp);
+    // The Vibe allowance is a share of a plan; the API budget is money.
+    let mut entry = if vibe {
+        let mut entry = credit(
+            "mistral-vibe-monthly",
+            "Vibe Code monthly quota",
+            "%",
+            Some(100.0 - used),
+        );
+        entry.used = Some(used);
+        entry.limit = Some(100.0);
+        entry
+    } else {
+        let unit = budget["currency"].as_str().unwrap_or("EUR").to_uppercase();
+        let spent = initial * used / 100.0;
+        let mut entry = credit(
+            "mistral-api-monthly",
+            "API monthly budget",
+            &unit,
+            Some(initial - spent),
+        );
+        entry.used = Some(spent);
+        entry.limit = Some(initial);
+        entry
+    };
+    entry.reset_at = reset_at;
     Ok(vec![entry])
 }
 

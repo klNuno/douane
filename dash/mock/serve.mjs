@@ -32,7 +32,10 @@ const accounts = [
 	account('acc-copilot', 'copilot', 'GitHub', { subscription: tier('pro', 'Copilot Pro') }),
 	account('acc-go', 'opencode_go', 'OpenCode Go', { subscription: tier('go', 'OpenCode Go') }),
 	account('acc-deepseek', 'openai_compatible', 'DeepSeek', { route: 'deepseek', base_url: 'https://api.deepseek.com/v1', dialect: 'chat', models: [] }),
-	account('acc-openrouter', 'openai_compatible', 'OpenRouter', { route: 'openrouter', base_url: 'https://openrouter.ai/api/v1', dialect: 'chat', models: [] })
+	account('acc-openrouter', 'openai_compatible', 'OpenRouter', { route: 'openrouter', base_url: 'https://openrouter.ai/api/v1', dialect: 'chat', models: [] }),
+	// One Mistral route: an API key on the API budget, a Vibe key on the Vibe Code allowance.
+	account('acc-mistral-api', 'openai_compatible', 'Mistral API', { route: 'mistral', base_url: 'https://api.mistral.ai/v1', dialect: 'chat', models: [], quota_supported: true }),
+	account('acc-mistral-vibe', 'openai_compatible', 'Mistral Vibe', { route: 'mistral', base_url: 'https://api.mistral.ai/v1', dialect: 'chat', models: [], metadata: { call_type: 'main_call' }, quota_supported: true })
 ];
 const window = (id, label, remaining_percent, hours) => ({ id, label, remaining_percent, reset_at: at(hours) });
 const quota = (account_id, windows, extra = {}) => ({
@@ -54,7 +57,11 @@ const quotas = [
 	quota('acc-codex-plus', [window('five-hour', '5 hours', 100, 4.5), window('weekly', 'Weekly', 10, 40)]),
 	quota('acc-grok', [window('weekly', 'Weekly', 58, 132)]),
 	quota('acc-copilot', [window('premium', 'Premium requests', 81, 24 * 15)]),
-	quota('acc-go', [window('five-hour', '5 hours', 100, 5), window('weekly', 'Weekly', 88, 70), window('monthly', 'Monthly', 61, 24 * 15)])
+	quota('acc-go', [window('five-hour', '5 hours', 100, 5), window('weekly', 'Weekly', 88, 70), window('monthly', 'Monthly', 61, 24 * 15)]),
+	quota('acc-mistral-api', [window('mistral-api-monthly', 'API monthly budget', 90, 24 * 16)], {
+		credits: [{ id: 'mistral-api-monthly', label: 'API monthly budget', used: 5, limit: 50, remaining: 45, unit: 'EUR', reset_at: at(24 * 16), unlimited: null, enabled: null }]
+	}),
+	quota('acc-mistral-vibe', [window('mistral-vibe-monthly', 'Vibe Code monthly quota', 62.5, 24 * 16)])
 ];
 // Recorded quota history over the last six days, consistent with the snapshot above:
 // each window drains during the day toward its current value and restarts at 100 on reset.
@@ -132,7 +139,7 @@ const client = (id, name, hint, access, shares, account_shares = {}) => ({ id, n
 const clients = [
 	client('cl-desktop', 'Desktop', '9f3a', { all: true }, {}),
 	client('cl-family', 'Family', '41c7', { all: false, pools: ['claude'] }, { claude: 25 }),
-	client('cl-laptop', 'Laptop', 'b80e', { all: false, pools: ['codex', 'claude'] }, { codex: 40 })
+	client('cl-laptop', 'Laptop', 'b80e', { all: false, pools: ['codex', 'claude', 'mistral'], accounts: ['acc-openrouter'] }, { codex: 40 })
 ];
 // A month of hourly traffic per client, quieter at night; '' predates the keys.
 const hourly = [];

@@ -155,13 +155,20 @@ export const providerNames: Record<string, string> = {
 };
 /** The pool an account serves: its route for a custom endpoint, else its provider. */
 export function accountPool(account: Account) { return account.route || account.provider; }
-export type Pool = { id: string; provider: string; name: string; accounts: Account[] };
+/** API hosts whose custom endpoints show their brand's mark. */
+const brandHosts: Record<string, string> = { 'api.mistral.ai': 'mistral', 'openrouter.ai': 'openrouter' };
+/** The mark an account shows: its API host's brand for a custom endpoint, else its provider. */
+export function accountMark(account: Pick<Account, 'provider' | 'base_url'>) {
+	if (account.provider !== 'openai_compatible' || !account.base_url) return account.provider;
+	try { return brandHosts[new URL(account.base_url).hostname] ?? account.provider; } catch { return account.provider; }
+}
+export type Pool = { id: string; provider: string; mark: string; name: string; accounts: Account[] };
 /** Pools with their accounts, in the order accounts arrive. */
 export function pools(accounts: Account[]): Pool[] {
 	const byId = new Map<string, Pool>();
 	for (const account of accounts) {
 		const id = accountPool(account);
-		const pool = byId.get(id) ?? { id, provider: account.provider, name: account.route ? account.name : providerName(account.provider), accounts: [] };
+		const pool = byId.get(id) ?? { id, provider: account.provider, mark: accountMark(account), name: account.route ? account.name : providerName(account.provider), accounts: [] };
 		pool.accounts.push(account);
 		byId.set(id, pool);
 	}
@@ -197,7 +204,7 @@ export function resetLabel(value?: string | null) {
 }
 export function creditValue(value: number | null | undefined, unit: string) {
 	if (value == null) return t('credit.unknown');
-	if (unit === 'USD') return new Intl.NumberFormat(locale(), { style: 'currency', currency: 'USD', maximumFractionDigits: Math.abs(value) < 0.01 && value !== 0 ? 6 : 2 }).format(value);
+	if (/^[A-Z]{3}$/.test(unit)) return new Intl.NumberFormat(locale(), { style: 'currency', currency: unit, maximumFractionDigits: Math.abs(value) < 0.01 && value !== 0 ? 6 : 2 }).format(value);
 	if (/^[A-Z]{3}_minor$/.test(unit)) return new Intl.NumberFormat(locale(), { style: 'currency', currency: unit.slice(0, 3), maximumFractionDigits: 2 }).format(value / 100);
 	if (unit === 'requests') return t(value === 1 ? 'credit.requests.one' : 'credit.requests.other', { count: value });
 	if (unit === '%') return new Intl.NumberFormat(locale(), { style: 'percent', maximumFractionDigits: 2 }).format(value / 100);

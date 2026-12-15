@@ -14,7 +14,7 @@
 	import ClientEditor from './client-editor.svelte';
 	import ClientKey from './client-key.svelte';
 	import ClientStats from './client-stats.svelte';
-	import { management, pools as poolsOf, privateLabel, providerName, formatDecimal, resetLabel, formatDate, usageKinds, usageKindLabel, usageFamily, type Account, type Client, type ClientSaved, type ClientsReport, type ClientUsage, type Pool, type UsageKind } from '$lib/management';
+	import { accountMark, management, pools as poolsOf, privateLabel, providerName, formatDecimal, resetLabel, formatDate, usageKinds, usageKindLabel, usageFamily, type Account, type Client, type ClientSaved, type ClientsReport, type ClientUsage, type Pool, type UsageKind } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
 	let { report, accounts, busy, updated, activity }: { activity: (id: string) => void; report: ClientsReport | null; accounts: Account[]; busy: string; updated: (message: string) => Promise<void> } = $props();
 	const noKeyColor = '#d6def0';
@@ -33,7 +33,7 @@
 	let anonymous = $derived(usage.some(row => (row.clients[''] ?? 0) > 0));
 	let former = $derived(usage.some(row => Object.entries(row.clients).some(([id, points]) => id && !names.has(id) && points > 0)));
 	function percent(value: number) { return t('common.percent', { value: formatDecimal(value) }); }
-	function pool(id: string): Pool { return pools.find(item => item.id === id) ?? { id, provider: id, name: id, accounts: [] }; }
+	function pool(id: string): Pool { return pools.find(item => item.id === id) ?? { id, provider: id, mark: id, name: id, accounts: [] }; }
 	function accountName(id: string) { const account = accounts.find(item => item.id === id); return account ? privateLabel(account.name) : t('activity.unknownAccount'); }
 	function byKind(a: { kind: UsageKind }, b: { kind: UsageKind }) { return usageKinds.indexOf(a.kind) - usageKinds.indexOf(b.kind); }
 	function kindTitle(kind: UsageKind) { const family = usageFamily(kind); return family ? t('clients.familyWeek', { family }) : undefined; }
@@ -137,10 +137,10 @@
 				<div class="grants">
 					{#if client.access.all}<span class="tag strong">{t('clients.allAccounts')}</span>
 					{:else}
-						{#each access.whole as item (item.id)}<span class="tag"><ProviderMark provider={item.provider} size={17}/>{item.name}</span>{/each}
-						{#each access.single as account (account.id)}<span class="tag"><ProviderMark provider={account.provider} size={17}/>{privateLabel(account.name)}</span>{/each}
+						{#each access.whole as item (item.id)}<span class="tag"><ProviderMark provider={item.mark} size={17}/>{item.name}</span>{/each}
+						{#each access.single as account (account.id)}<span class="tag"><ProviderMark provider={accountMark(account)} size={17}/>{privateLabel(account.name)}</span>{/each}
 						{#each access.missing as id (id)}<span class="tag muted">{t('activity.unknownAccount')}</span>{/each}
-						{#each Object.keys(client.borrows ?? {}) as lent (lent)}{@const lender = accounts.find(account => account.id === lent)}{#if lender}<span class="tag" title={t('clients.borrowInfo')}><ProviderMark provider={lender.provider} size={17}/>{t('clients.borrowTag', { name: privateLabel(lender.name) })}</span>{/if}{/each}
+						{#each Object.keys(client.borrows ?? {}) as lent (lent)}{@const lender = accounts.find(account => account.id === lent)}{#if lender}<span class="tag" title={t('clients.borrowInfo')}><ProviderMark provider={accountMark(lender)} size={17}/>{t('clients.borrowTag', { name: privateLabel(lender.name) })}</span>{/if}{/each}
 						{#if !access.whole.length && !access.single.length && !access.missing.length}<span class="tag muted">{t('clients.noAccess')}</span>{/if}
 					{/if}
 					{#each shares as [id, share] (id)}{@const item = pool(id)}<span class="share-chip" title={t('clients.shareOf', { pool: item.name })}><ChartPie size={15}/>{item.name}<strong>{percent(share)}</strong></span>{/each}
@@ -151,7 +151,7 @@
 					<div class="account-grid">
 						{#each usedBy as entry (entry.account.id)}
 							<div class="account-tile">
-								<p class="pool-name"><ProviderMark provider={entry.pool.provider} size={18}/><span>{accountName(entry.account.id)}</span></p>
+								<p class="pool-name"><ProviderMark provider={accountMark(entry.account)} size={18}/><span>{accountName(entry.account.id)}</span></p>
 								{#each entry.kinds as kind (kind.kind)}
 									<div class="usage-line">
 										<span class="kind" title={kindTitle(kind.kind)}>{usageKindLabel(kind.kind)}</span>
