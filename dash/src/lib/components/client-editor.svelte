@@ -63,7 +63,7 @@
 					{#each pools as pool (pool.id)}
 						{@const whole = chosenPools.includes(pool.id)}
 						<div class="pool">
-							<label class="pool-row" title={t('clients.wholePool', { pool: pool.name })}><input type="checkbox" checked={whole} onchange={() => togglePool(pool.id)}/><ProviderMark provider={pool.provider} size={20}/><strong>{pool.name}</strong></label>
+							<label class="pool-row" title={t('clients.wholePool', { pool: pool.name })}><input type="checkbox" checked={whole} onchange={() => togglePool(pool.id)}/><ProviderMark provider={pool.mark} size={20}/><strong>{pool.name}</strong></label>
 							<div class="account-chips">{#each pool.accounts as account (account.id)}{@const on = whole || chosenAccounts.includes(account.id)}<button type="button" class={['chip', on && 'on']} aria-pressed={on} disabled={whole} onclick={() => toggleAccount(account.id)}>{privateLabel(account.name)}</button>{/each}</div>
 						</div>
 					{/each}

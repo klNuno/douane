@@ -139,7 +139,7 @@ const client = (id, name, hint, access, shares, account_shares = {}) => ({ id, n
 const clients = [
 	client('cl-desktop', 'Desktop', '9f3a', { all: true }, {}),
 	client('cl-family', 'Family', '41c7', { all: false, pools: ['claude'] }, { claude: 25 }),
-	client('cl-laptop', 'Laptop', 'b80e', { all: false, pools: ['codex', 'claude'] }, { codex: 40 })
+	client('cl-laptop', 'Laptop', 'b80e', { all: false, pools: ['codex', 'claude', 'mistral'], accounts: ['acc-openrouter'] }, { codex: 40 })
 ];
 // A month of hourly traffic per client, quieter at night; '' predates the keys.
 const hourly = [];
