@@ -900,6 +900,48 @@ async fn compatible_quota_drops_old_balance_and_backoff_on_key_rotation() {
 }
 
 #[tokio::test]
+async fn compatible_quota_drops_the_other_budget_when_call_type_changes() {
+    // Mistral bills a key by its `call_type` metadata, so a reading taken
+    // before the change describes the other budget.
+    let (_directory, store, service, id) = billing_fixture().await;
+    let old = store.get(&id).await.unwrap();
+    service
+        .complete_refresh(
+            &id,
+            &old,
+            Err(SubscriptionError::Upstream(503)),
+            Trigger::Manual,
+        )
+        .await
+        .unwrap();
+    store
+        .update_endpoint(
+            &id,
+            super::super::EndpointPatch {
+                metadata: Some([("call_type".into(), "main_call".into())].into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .complete_refresh(
+                &id,
+                &old,
+                Err(SubscriptionError::Upstream(503)),
+                Trigger::Manual
+            )
+            .await,
+        Err(SubscriptionError::NotFound)
+    ));
+    assert!(
+        service.refresh_background(&id).await.is_some(),
+        "the old budget delayed a read for the new one"
+    );
+}
+
+#[tokio::test]
 async fn compatible_quota_reads_only_documented_billing_endpoints() {
     use axum::{
         Json, Router,
