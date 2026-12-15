@@ -50,8 +50,12 @@ impl QuotaService {
         )
         .await;
         let billing = match (api, result) {
-            (BillingApi::MistralVibe, Err(SubscriptionError::Upstream(403))) => Default::default(),
-            (_, result) => api.parse(&result?, time::OffsetDateTime::now_utc())?,
+            (BillingApi::Mistral, Err(SubscriptionError::Upstream(403))) => Default::default(),
+            (_, result) => api.parse(
+                &result?,
+                time::OffsetDateTime::now_utc(),
+                account.metadata.contains_key("call_type"),
+            )?,
         };
         Ok(Observation {
             windows: billing.windows,
