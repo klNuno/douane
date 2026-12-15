@@ -375,6 +375,33 @@ async fn without_a_catalog_only_rows_that_cannot_chat_leave() {
     assert_eq!(codestral["name"], "codestral-2508");
 }
 
+#[tokio::test]
+async fn opencode_go_embedding_rows_leave_by_their_own_modalities() {
+    // OpenCode Go's listing marks its models with `type` and
+    // `modalities.output`; models.dev has no entry for these.
+    let (server, _upstream) = upstream(vec![
+        json!({"id":"deepseek-v4.1-flash","object":"model","type":"chat",
+            "modalities":{"input":["text"],"output":["text"]}}),
+        json!({"id":"text-embedding-3-small","object":"model","type":"embedding",
+            "modalities":{"input":["text"],"output":["embedding"]}}),
+        json!({"id":"qwen3-embedding-8b","object":"model","type":"embedding",
+            "modalities":{"input":["text"],"output":["embedding"]}}),
+    ])
+    .await;
+    let gateway = Gateway::new(
+        json!({"provider":"opencode_go","access_token":"fixture-go-key","base_url":server.url}),
+        None,
+    )
+    .await;
+    let ids: Vec<String> = gateway
+        .rows()
+        .await
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["opencode_go/deepseek-v4.1-flash"]);
+}
+
 /// Every Chat body the upstream received for `model`, probes left out.
 fn efforts(upstream: &Upstream, model: &str) -> Vec<Value> {
     upstream
