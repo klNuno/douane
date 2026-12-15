@@ -56,3 +56,21 @@ test('checking a key stays on the dashboard origin and refuses redirects', async
   assert.equal(options.redirect, 'error');
   assert.equal(options.cache, 'no-store');
 });
+
+test('a custom endpoint on a known API host shows that brand on its pool', async () => {
+  const { accountMark, pools } = await server.ssrLoadModule('/src/lib/management.ts');
+  const endpoint = (route, base_url) => ({ id: route, name: route, provider: 'openai_compatible', route, base_url });
+  assert.equal(accountMark(endpoint('mistral-julio', 'https://api.mistral.ai/v1')), 'mistral');
+  assert.equal(accountMark(endpoint('openrouter', 'https://openrouter.ai/api/v1')), 'openrouter');
+  assert.equal(accountMark(endpoint('private', 'https://llm.example/v1')), 'openai_compatible');
+  assert.equal(accountMark({ provider: 'codex' }), 'codex');
+  assert.deepEqual(pools([endpoint('mistral', 'https://api.mistral.ai/v1')]).map(pool => pool.mark), ['mistral']);
+  const { default: ProviderMark } = await server.ssrLoadModule('/src/lib/components/provider-mark.svelte');
+  for (const provider of ['mistral', 'openrouter']) assert.match(render(ProviderMark, { props: { provider } }).body, /<img/);
+});
+
+test('a budget in any ISO currency reads as money', async () => {
+  const { creditValue } = await server.ssrLoadModule('/src/lib/management.ts');
+  assert.match(creditValue(45, 'EUR'), /€/);
+  assert.match(creditValue(3.5, 'USD'), /\$/);
+});

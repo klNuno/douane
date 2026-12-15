@@ -15,10 +15,12 @@ Static SVG brand marks bundled with the dashboard. No package or runtime CDN is 
 | GitHub Copilot | `copilot.svg` | [LobeHub 1.95.1, GithubCopilot](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/githubcopilot.svg) | MIT library asset; white monochrome variant. |
 | Muse Code / Meta | `meta.svg` | [LobeHub 1.95.1, Meta color](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/meta-color.svg) | MIT library asset; original blue Meta symbol. |
 | Qwen | `qwen.svg` | [LobeHub 1.95.1, Qwen color](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/qwen-color.svg) | MIT library asset; original violet gradient. |
+| Mistral | `mistral.svg` | [LobeHub 1.95.1, Mistral color](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/mistral-color.svg) | MIT library asset; original orange-to-red gradient blocks. Shown for custom endpoints on `api.mistral.ai`. |
+| OpenRouter | `openrouter.svg` | [LobeHub 1.95.1, OpenRouter](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/openrouter.svg) | MIT library asset; white monochrome variant. Shown for custom endpoints on `openrouter.ai`. |
 
 LobeHub's package metadata declares MIT and points to [the library license](https://github.com/lobehub/lobe-icons/blob/master/LICENSE). Logo trademarks remain with their respective owners. Google's press asset is recorded separately rather than represented as an open-source grant.
 
-OpenAI-compatible is a protocol category, not a provider brand. Use a neutral connection symbol for `openai_compatible`; no new or invented brand mark is included. `openai.svg` is available when explicitly identifying OpenAI itself.
+OpenAI-compatible is a protocol category, not a provider brand. Use a neutral connection symbol for `openai_compatible`, except a custom endpoint on a known API host (Mistral, OpenRouter), which shows that host's mark; no new or invented brand mark is included. `openai.svg` is available when explicitly identifying OpenAI itself.
 
 ## Rendering
 

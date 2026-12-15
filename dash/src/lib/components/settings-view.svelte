@@ -69,7 +69,7 @@
 	<section class="settings-section"><div><h2>{t('settings.order')}</h2><p>{t('settings.orderDescription')}</p></div><div class="order-fields">
 		<div class="pace-setting"><div><span id="keep-fable-label">{t('settings.keepFable')}</span><p id="keep-fable-description">{t('settings.keepFableDescription')}</p></div><button type="button" class="switch" class:on={draft.keep_fable} role="switch" aria-labelledby="keep-fable-label" aria-describedby="keep-fable-description" aria-checked={draft.keep_fable ?? false} disabled={!!busy} onclick={() => route({ keep_fable: !draft.keep_fable })}><span></span></button></div>
 		{#each manualPools as pool (pool.id)}{@const list = ordered(pool)}
-			<div class="order-list"><p class="provider-label"><ProviderMark provider={pool.provider} size={22}/>{pool.name}</p>
+			<div class="order-list"><p class="provider-label"><ProviderMark provider={pool.mark} size={22}/>{pool.name}</p>
 				<ol>{#each list as account, index (account.id)}{@const name = privateLabel(account.name)}<li><span class="position tabular">{index + 1}</span><span class="order-name">{name}</span><button type="button" class="icon-button" title={t('settings.orderUp', { name })} aria-label={t('settings.orderUp', { name })} disabled={!!busy || index === 0} onclick={() => move(pool, index, -1)}><ArrowUp size={18}/></button><button type="button" class="icon-button" title={t('settings.orderDown', { name })} aria-label={t('settings.orderDown', { name })} disabled={!!busy || index === list.length - 1} onclick={() => move(pool, index, 1)}><ArrowDown size={18}/></button></li>{/each}</ol>
 			</div>
 		{:else}<p class="muted small">{t('settings.orderHint')}</p>{/each}

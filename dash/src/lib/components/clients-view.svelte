@@ -14,7 +14,7 @@
 	import ClientEditor from './client-editor.svelte';
 	import ClientKey from './client-key.svelte';
 	import ClientStats from './client-stats.svelte';
-	import { management, pools as poolsOf, privateLabel, providerName, formatDecimal, resetLabel, formatDate, usageKinds, usageKindLabel, usageFamily, type Account, type Client, type ClientSaved, type ClientsReport, type ClientUsage, type Pool, type UsageKind } from '$lib/management';
+	import { accountMark, management, pools as poolsOf, privateLabel, providerName, formatDecimal, resetLabel, formatDate, usageKinds, usageKindLabel, usageFamily, type Account, type Client, type ClientSaved, type ClientsReport, type ClientUsage, type Pool, type UsageKind } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
 	let { report, accounts, busy, updated, activity }: { activity: (id: string) => void; report: ClientsReport | null; accounts: Account[]; busy: string; updated: (message: string) => Promise<void> } = $props();
 	const noKeyColor = '#d6def0';
@@ -33,7 +33,7 @@
 	let anonymous = $derived(usage.some(row => (row.clients[''] ?? 0) > 0));
 	let former = $derived(usage.some(row => Object.entries(row.clients).some(([id, points]) => id && !names.has(id) && points > 0)));
 	function percent(value: number) { return t('common.percent', { value: formatDecimal(value) }); }
-	function pool(id: string): Pool { return pools.find(item => item.id === id) ?? { id, provider: id, name: id, accounts: [] }; }
+	function pool(id: string): Pool { return pools.find(item => item.id === id) ?? { id, provider: id, mark: id, name: id, accounts: [] }; }
 	function accountName(id: string) { const account = accounts.find(item => item.id === id); return account ? privateLabel(account.name) : t('activity.unknownAccount'); }
 	function byKind(a: { kind: UsageKind }, b: { kind: UsageKind }) { return usageKinds.indexOf(a.kind) - usageKinds.indexOf(b.kind); }
 	function kindTitle(kind: UsageKind) { const family = usageFamily(kind); return family ? t('clients.familyWeek', { family }) : undefined; }
@@ -151,7 +151,7 @@
 					<div class="account-grid">
 						{#each usedBy as entry (entry.account.id)}
 							<div class="account-tile">
-								<p class="pool-name"><ProviderMark provider={entry.pool.provider} size={18}/><span>{accountName(entry.account.id)}</span></p>
+								<p class="pool-name"><ProviderMark provider={accountMark(entry.account)} size={18}/><span>{accountName(entry.account.id)}</span></p>
 								{#each entry.kinds as kind (kind.kind)}
 									<div class="usage-line">
 										<span class="kind" title={kindTitle(kind.kind)}>{usageKindLabel(kind.kind)}</span>

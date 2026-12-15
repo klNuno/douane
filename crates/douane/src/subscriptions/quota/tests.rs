@@ -1085,7 +1085,7 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                 assert_eq!(budget.remaining_percent, Some(90.0));
                 assert_eq!(budget.reset_at.as_deref(), Some("2026-12-01T00:00:00Z"));
                 assert_eq!(first.credits.len(), 1);
-                assert_eq!(first.credits[0].unit, "eur");
+                assert_eq!(first.credits[0].unit, "EUR");
                 assert_eq!(first.credits[0].remaining, Some(45.0));
                 assert_eq!(first.credits[0].limit, Some(50.0));
             }

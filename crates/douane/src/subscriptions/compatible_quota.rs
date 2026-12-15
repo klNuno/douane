@@ -305,7 +305,7 @@ fn mistral(response: &Value, vibe: bool) -> Result<Vec<QuotaCredits>, Subscripti
         entry.limit = Some(100.0);
         entry
     } else {
-        let unit = budget["currency"].as_str().unwrap_or("eur").to_lowercase();
+        let unit = budget["currency"].as_str().unwrap_or("EUR").to_uppercase();
         let spent = initial * used / 100.0;
         let mut entry = credit(
             "mistral-api-monthly",
