@@ -41,3 +41,13 @@ keep_fable = false
 # Account ids in the order the "manual" strategy spends them, per provider.
 [settings.account_order]
 # claude = ["first-account-id", "second-account-id"]
+
+# Quotas > API credits shows dated readings separately from subscription windows.
+# Use an existing account ID. A reading never enables the account or affects routing.
+# Omit remaining_usd for an unknown balance. The limit and expiry are optional.
+# PATCH /admin/api/settings replaces the entire api_credits map when supplied.
+# [settings.api_credits.example-account-id]
+# observed_at = "2026-01-01T12:00:00Z"
+# remaining_usd = 12.50
+# limit_usd = 50.00
+# expires_at = "2026-02-01T00:00:00Z"

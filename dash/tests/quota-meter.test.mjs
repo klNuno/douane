@@ -109,3 +109,29 @@ test('unknown estimates are visibly partial; disabled and hidden accounts leave 
   assert.match(all, /No account to show/);
   assert.ok(tags(page({ current: null }), 'meter').every(tag => !tag.includes('aria-valuenow')));
 });
+
+test('API grants stay separate from subscription meters, including zero and disabled accounts', () => {
+  const grant = { remaining_usd: 0, limit_usd: 100, observed_at: '2026-10-29T12:00:00Z' };
+  const accounts = [
+    { id: 'zero', provider: 'codex', name: 'Design', enabled: true },
+    { id: 'off', provider: 'openai_compatible', name: 'Offline', enabled: false, quota_supported: false, base_url: 'https://api.anthropic.com/v1' },
+    { id: 'hidden', provider: 'claude', name: 'Hidden', enabled: true }
+  ];
+  const renderPage = api_credits => render(View, { props: {
+    accounts, hiddenAccountIds: new Set(['hidden']), busy: '', settings: { api_credits },
+    quotas: [{ account_id: 'zero', windows: [{ id: 'weekly', label: 'Weekly', remaining_percent: 67 }] }],
+    resetUpdated() {}, manageAccounts() {}, refresh() {}
+  } }).body;
+  const body = renderPage({ zero: grant, off: { ...grant, remaining_usd: 43.25 }, hidden: grant });
+  assert.match(body, /API credits/);
+  assert.match(body, /Offline/);
+  assert.match(body, /Disabled/);
+  assert.doesNotMatch(body, /Hidden|Refresh Offline/);
+  assert.match(body, /\$43\.25/);
+  assert.deepEqual(tags(body, 'meter').map(tag => tag.match(/aria-valuenow="([^"]+)"/)?.[1]).sort(), ['0', '43.25', '67']);
+  const expired = renderPage({ off: { ...grant, remaining_usd: 87, observed_at: '2020-10-29T12:00:00Z', expires_at: '2020-10-30T00:00:00Z' } });
+  assert.match(expired, /Expired/);
+  assert.doesNotMatch(expired, /\$87/);
+  assert.match(renderPage({}), /Offline/);
+  assert.ok(tags(renderPage({}), 'meter').some(tag => !tag.includes('aria-valuenow')));
+});

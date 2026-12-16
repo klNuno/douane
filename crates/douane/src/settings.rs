@@ -39,6 +39,9 @@ pub struct Server {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// Dashboard-only balance readings by account id. Never used for routing.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_credits: BTreeMap<String, ApiCredit>,
     pub strategy: crate::scheduler::Strategy,
     pub provider_strategies: BTreeMap<String, crate::scheduler::Strategy>,
     pub quota_refresh_seconds: u64,
@@ -141,6 +144,7 @@ impl Default for Settings {
             default_provider: None,
             quota_display: BTreeMap::new(),
             quota_windows: BTreeMap::new(),
+            api_credits: BTreeMap::new(),
             show_provider_pace: false,
             plan_weights: BTreeMap::new(),
             free_before_reset_hours: 6,
@@ -201,8 +205,38 @@ fn normalize_client_api_base_url(value: &str) -> Result<String> {
     url.set_path(&path);
     Ok(url.into())
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiCredit {
+    pub observed_at: String,
+    pub expires_at: Option<String>,
+    pub remaining_usd: Option<f64>,
+    pub limit_usd: Option<f64>,
+}
+
 impl Settings {
     pub fn validate(&self) -> Result<()> {
+        for (id, credit) in &self.api_credits {
+            use crate::subscriptions::parse_timestamp;
+            let observed =
+                parse_timestamp(&credit.observed_at).context("invalid credit observation date")?;
+            if !window_id(id)
+                || credit
+                    .expires_at
+                    .as_deref()
+                    .is_some_and(|date| parse_timestamp(date).is_none_or(|end| end <= observed))
+                || credit
+                    .limit_usd
+                    .is_some_and(|limit| !limit.is_finite() || limit <= 0.0)
+                || credit.remaining_usd.is_some_and(|balance| {
+                    !balance.is_finite()
+                        || balance < 0.0
+                        || credit.limit_usd.is_some_and(|limit| balance > limit)
+                })
+            {
+                bail!("invalid API credit balance, limit or expiry");
+            }
+        }
         if !(30..=86400).contains(&self.quota_refresh_seconds) {
             bail!("quota_refresh_seconds must be between 30 and 86400");
         }
@@ -329,6 +363,38 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_credits_accept_zero_and_round_trip_without_changing_routing() {
+        let input = r#"[api_credits.sample]
+remaining_usd = 0.0
+limit_usd = 100.0
+observed_at = "2026-10-29T12:00:00Z"
+expires_at = "2026-11-02T00:00:00Z"
+"#;
+        let settings: Settings = toml::from_str(input).unwrap();
+        settings.validate().unwrap();
+        let saved = toml::to_string(&settings).unwrap();
+        let loaded: Settings = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap()["api_credits"]["sample"]["remaining_usd"],
+            0.0
+        );
+        for bad in [
+            input.replace("0.0\nlimit", "-1.0\nlimit"),
+            input.replace("100.0", "0.0"),
+            input.replace("0.0\nlimit", "101.0\nlimit"),
+            input.replace("2026-10-29", "invalid"),
+            input.replace("2026-11-02", "2026-10-28"),
+        ] {
+            assert!(
+                toml::from_str::<Settings>(&bad)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn retired_replay_settings_still_load_and_leave_on_the_next_save() {

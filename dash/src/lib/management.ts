@@ -60,7 +60,8 @@ export type ClientSaved = { client: Client; key: string | null };
 export type Strategy = 'round-robin' | 'fill-first' | 'reset-first' | 'manual' | 'smart';
 export type QuotaDisplay = 'accounts' | 'average';
 export type QuotaWindowChoice = { hidden?: string[]; primary?: string | null };
-export type Settings = { strategy: Strategy; quota_refresh_seconds: number; request_timeout_seconds: number; default_provider: string | null; provider_strategies?: Record<string, Strategy>; account_order?: Record<string, string[]>; keep_fable?: boolean; quota_display?: Record<string, QuotaDisplay>; quota_windows?: Record<string, QuotaWindowChoice>; show_provider_pace?: boolean; free_before_reset_hours?: number; share_release?: ShareRelease; plan_weights?: PlanWeights };
+export type ApiCredit = { observed_at: string; expires_at?: string | null; remaining_usd?: number | null; limit_usd?: number | null };
+export type Settings = { api_credits?: Record<string, ApiCredit>; strategy: Strategy; quota_refresh_seconds: number; request_timeout_seconds: number; default_provider: string | null; provider_strategies?: Record<string, Strategy>; account_order?: Record<string, string[]>; keep_fable?: boolean; quota_display?: Record<string, QuotaDisplay>; quota_windows?: Record<string, QuotaWindowChoice>; show_provider_pace?: boolean; free_before_reset_hours?: number; share_release?: ShareRelease; plan_weights?: PlanWeights };
 /** Pool weight per provider id, then per subscription id, in (0, 1000]; absent means the plan multiplier, its published ratio, or 1. */
 export type PlanWeights = Record<string, Record<string, number>>;
 /** When unused client shares stop being reserved: the last seventh of a window, or only `free_before_reset_hours` before the weekly reset. */
@@ -156,7 +157,7 @@ export const providerNames: Record<string, string> = {
 /** The pool an account serves: its route for a custom endpoint, else its provider. */
 export function accountPool(account: Account) { return account.route || account.provider; }
 /** API hosts whose custom endpoints show their brand's mark. */
-const brandHosts: Record<string, string> = { 'api.mistral.ai': 'mistral', 'openrouter.ai': 'openrouter' };
+const brandHosts: Record<string, string> = { 'api.anthropic.com': 'claude', 'api.openai.com': 'openai', 'api.mistral.ai': 'mistral', 'openrouter.ai': 'openrouter' };
 /** The mark an account shows: its API host's brand for a custom endpoint, else its provider. */
 export function accountMark(account: Pick<Account, 'provider' | 'base_url'>) {
 	if (account.provider !== 'openai_compatible' || !account.base_url) return account.provider;
