@@ -110,7 +110,11 @@ impl Signatures {
             // signature, that call carries none this account can read.
             if model
                 && stripped.contains(&true)
-                && let Some(call) = parts.iter_mut().find(|p| p.get("functionCall").is_some())
+                && let Some(call) = parts.iter_mut().find(|p| {
+                    p.get("functionCall")
+                        .or_else(|| p.get("function_call"))
+                        .is_some()
+                })
                 && KEYS.iter().all(|key| call.get(key).is_none())
             {
                 call["thoughtSignature"] = Value::from(BYPASS);
@@ -307,6 +311,19 @@ mod tests {
         assert!(parts[0].get("thoughtSignature").is_none());
         assert_eq!(parts[1]["thoughtSignature"], BYPASS);
         assert!(parts[2].get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn a_snake_case_call_gets_the_bypass_too() {
+        let book = Signatures::default();
+        let mut request = json!({"contents":[{"role":"model","parts":[
+            {"function_call":{"name":"a"},"thought_signature":"OLD"}
+        ]}]});
+        assert_eq!(book.scrub("x", &mut request), 1);
+        assert_eq!(
+            request["contents"][0]["parts"][0],
+            json!({"function_call":{"name":"a"},"thoughtSignature":BYPASS})
+        );
     }
 
     #[test]
