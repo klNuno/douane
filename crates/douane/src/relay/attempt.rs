@@ -1,19 +1,6 @@
 use super::*;
 use crate::subscriptions::cooldown::{Transport, classify_http, google_refusal};
 use time::OffsetDateTime;
-/// A signed Gemini turn whose owner rests: the client waits for that account.
-pub(super) fn owner_rate_limit(seconds: u64) -> Response {
-    let mut response = error(
-        StatusCode::TOO_MANY_REQUESTS,
-        "the Antigravity account that signed this conversation is temporarily unavailable; retry after Retry-After",
-    );
-    response.headers_mut().insert(
-        header::RETRY_AFTER,
-        seconds.max(1).to_string().parse().unwrap(),
-    );
-    response
-}
-
 pub async fn forward(
     State(state): State<Arc<AppState>>,
     OriginalUri(uri): OriginalUri,
@@ -47,15 +34,6 @@ async fn relay_request(
     let mut tried = Vec::new();
     let mut candidates = candidates.into_iter();
     while let Some(candidate) = candidates.next() {
-        if request.owner.is_some() && candidate.blocked(&request.model) {
-            ledger::local_refusal(
-                &state,
-                request.client.as_ref(),
-                StatusCode::TOO_MANY_REQUESTS,
-                "signed conversation temporarily unavailable",
-            );
-            return owner_rate_limit(retry_seconds(&candidate, &request.model));
-        }
         let mut account = match state.oauth.credential(&candidate.id).await {
             Ok(account) => account,
             Err(_) => {
@@ -414,7 +392,7 @@ async fn refusal(
     idle: Duration,
     received: OffsetDateTime,
 ) -> Attempt {
-    let RelayRequest { model, owner, .. } = request;
+    let RelayRequest { model, .. } = request;
     let (to, native) = (upstream.to, upstream.native);
     let last_status = response.status();
     let limit_headers = response.headers().clone();
@@ -526,14 +504,6 @@ async fn refusal(
         let reason = google_reason
             .or(diagnostic)
             .or_else(|| Some(summary.into()));
-        if owner.is_some() && last_status == StatusCode::TOO_MANY_REQUESTS {
-            let current = state
-                .accounts
-                .get(&account.id)
-                .await
-                .unwrap_or_else(|| account.clone());
-            return Attempt::Finish(owner_rate_limit(retry_seconds(&current, model)));
-        }
         let native = if !matches!(
             last_status,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -594,13 +564,6 @@ pub(super) fn native_refusal(
         header::HeaderValue::from_static("application/json"),
     );
     Some(refusal)
-}
-
-fn retry_seconds(account: &AccountCredential, model: &str) -> u64 {
-    account
-        .retry_at(model)
-        .map(|until| (until - OffsetDateTime::now_utc()).whole_seconds().max(0) as u64 + 1)
-        .unwrap_or(30)
 }
 
 /// The upstream went quiet for longer than the request timeout.

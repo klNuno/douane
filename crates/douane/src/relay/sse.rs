@@ -239,6 +239,13 @@ pub(super) async fn observe_frame(
         &*frame
     };
     call.observe(frame);
+    if account.provider == SubscriptionProvider::Antigravity {
+        state
+            .signatures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(&account.id, body);
+    }
     if let Some(failure) = classify_event(
         account.provider,
         body,

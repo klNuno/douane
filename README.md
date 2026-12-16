@@ -194,8 +194,14 @@ sends the level (`gemini-3.8-flash` with `thinkingLevel: low`); douane sends it
 to `gemini-3.8-flash-low` when the catalog lists that id. Requests and answers
 cross unchanged apart from Cloud Code's envelope. The client keeps its own
 signed history: a session that carries signed turns stays on the account that
-signed them, and while that account rests the client gets a 429 with
-`Retry-After` rather than another account.
+signed them while it can serve. When that account is limited or out of quota,
+the session moves to another account like any other request. Google refuses
+a signature made by another account, so douane drops those from the history
+it sends and marks the first function call of each model turn with the
+validator bypass Google documents for unsigned history; the model loses the
+reasoning they carried, not the conversation. Signers are known for the
+answers douane relayed since it started: after a restart, older signatures
+count as foreign once.
 
 Each Antigravity account lists its own models (`fetchAvailableModels`), and
 plans differ: Claude Opus and Sonnet 5.5 are offered to some Google AI Pro

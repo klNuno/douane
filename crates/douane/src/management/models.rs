@@ -162,7 +162,7 @@ pub async fn gemini_models(
         Ok(client) => client,
         Err(refusal) => return error(StatusCode::UNAUTHORIZED, refusal.message()),
     };
-    let mut rows = state.antigravity_catalog_for(&client, None).await;
+    let mut rows = state.antigravity_catalog_for(&client).await;
     rows.sort_by_key(|m| catalog_rank(m.provider, &m.upstream_id));
     let models: Vec<_> = rows
         .iter()

@@ -89,9 +89,26 @@ fn refusal() -> Value {
 }
 
 fn answer() -> Value {
+    signed_answer("SYNTHETIC_CALL")
+}
+
+/// Each account signs with its own value, as Google binds a signature to
+/// the account that made it; the first account signs `SYNTHETIC_CALL`.
+fn signature_of(headers: &HeaderMap) -> String {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    match token.rsplit_once('-') {
+        Some((_, "0")) | None => "SYNTHETIC_CALL".into(),
+        Some((_, n)) => format!("SYNTHETIC_CALL_{n}"),
+    }
+}
+
+fn signed_answer(signature: &str) -> Value {
     json!({"candidates":[{"content":{"role":"model","parts":[
         {"thought":true,"text":"synthetic hidden"},
-        {"functionCall":{"name":"synthetic_tool","args":{"n":1}},"thoughtSignature":"SYNTHETIC_CALL"},
+        {"functionCall":{"name":"synthetic_tool","args":{"n":1}},"thoughtSignature":signature},
         {"text":"pong"}
     ]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3}})
 }
@@ -104,7 +121,11 @@ async fn generate(
     if let Some(limited) = mock.limit(&headers) {
         return limited;
     }
-    let reply = if blocked(&body) { refusal() } else { answer() };
+    let reply = if blocked(&body) {
+        refusal()
+    } else {
+        signed_answer(&signature_of(&headers))
+    };
     mock.received.lock().unwrap().push(body);
     Json(json!({"response": reply, "traceId": "synthetic"})).into_response()
 }
@@ -127,7 +148,7 @@ async fn stream(
             .into_response();
     }
     mock.received.lock().unwrap().push(body);
-    let full = answer();
+    let full = signed_answer(&signature_of(&headers));
     let mut data = String::new();
     for part in full["candidates"][0]["content"]["parts"]
         .as_array()
@@ -473,41 +494,62 @@ async fn google_refusals_reach_the_client_as_google_wrote_them() {
 }
 
 #[tokio::test]
-async fn a_signed_turn_waits_for_the_account_that_signed_it() {
+async fn a_signed_conversation_moves_when_its_account_stops_and_stays_there() {
     let fixture = Fixture::with(&["synthetic-pro"], 2).await;
     let mut body = request(None);
     body["sessionId"] = json!("synthetic-session-b");
-    assert_eq!(
-        generate_on(&fixture, "synthetic-pro", &body).await.status(),
-        200
-    );
-    let signer = fixture.mock.tokens.lock().unwrap()[0].clone();
+    // Each turn sends the history so far, as the client keeps it.
+    let mut history = body["contents"].clone();
+    let turn = async |fixture: &Fixture, body: &mut Value, history: &mut Value| {
+        body["contents"] = history.clone();
+        let answer = generate_on(fixture, "synthetic-pro", body).await;
+        assert_eq!(answer.status(), 200);
+        let answer: Value = answer.json().await.unwrap();
+        let history = history.as_array_mut().unwrap();
+        history.push(answer["candidates"][0]["content"].clone());
+        history.push(json!({"role":"user","parts":[
+            {"functionResponse":{"name":"synthetic_tool","response":{"ok":true}}}]}));
+        let sent =
+            fixture.mock.received.lock().unwrap().last().unwrap()["request"]["contents"].clone();
+        let token = fixture.mock.tokens.lock().unwrap().last().unwrap().clone();
+        (sent, token)
+    };
+    let signature = |sent: &Value, turn: usize| sent[turn]["parts"][1]["thoughtSignature"].clone();
+    let signed_by = |token: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", token.parse().unwrap());
+        json!(signature_of(&headers))
+    };
+
+    let (_, signer) = turn(&fixture, &mut body, &mut history).await;
+    // Its own signature reaches the account that made it untouched.
+    let (sent, again) = turn(&fixture, &mut body, &mut history).await;
+    assert_eq!(again, signer);
+    assert_eq!(signature(&sent, 1), signed_by(&signer));
+
+    // Its account is limited: the conversation moves instead of waiting,
+    // and the other account gets the bypass, never the first signature.
     *fixture.mock.limited.lock().unwrap() = Some(signer.clone());
-    body["contents"] = json!([
-        {"role":"user","parts":[{"text":"say pong"}]},
-        {"role":"model","parts":[{"text":"pong","thoughtSignature":"U1lOVEhFVElD"}]},
-        {"role":"user","parts":[{"text":"again"}]}
-    ]);
-    let refused = generate_on(&fixture, "synthetic-pro", &body).await;
-    assert_eq!(refused.status(), 429);
-    let first_delay = refused.headers()["retry-after"]
-        .to_str()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    assert!((29..=30).contains(&first_delay));
-    let sent = fixture.mock.tokens.lock().unwrap().len();
-    let local = generate_on(&fixture, "synthetic-pro", &body).await;
-    assert_eq!(local.status(), 429);
-    let local_delay = local.headers()["retry-after"]
-        .to_str()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    assert!(local_delay <= first_delay && local_delay >= 28);
-    let tokens = fixture.mock.tokens.lock().unwrap();
-    assert_eq!(tokens.len(), sent);
-    assert!(tokens.iter().all(|t| *t == signer), "{tokens:?}");
+    let (sent, moved) = turn(&fixture, &mut body, &mut history).await;
+    assert_ne!(moved, signer);
+    let tried = fixture.mock.tokens.lock().unwrap().clone();
+    assert_eq!(tried[tried.len() - 2], signer, "{tried:?}");
+    assert_eq!(signature(&sent, 1), "skip_thought_signature_validator");
+    assert_eq!(signature(&sent, 3), "skip_thought_signature_validator");
+    assert!(
+        !sent.to_string().contains(&signed_by(&signer).to_string()),
+        "{sent}"
+    );
+
+    // Once moved it stays, even with the first account free again, and
+    // keeps what the new account signed.
+    *fixture.mock.limited.lock().unwrap() = None;
+    let before = fixture.mock.tokens.lock().unwrap().len();
+    let (sent, stayed) = turn(&fixture, &mut body, &mut history).await;
+    assert_eq!(stayed, moved);
+    assert_eq!(fixture.mock.tokens.lock().unwrap().len(), before + 1);
+    assert_eq!(signature(&sent, 3), "skip_thought_signature_validator");
+    assert_eq!(signature(&sent, 5), signed_by(&moved));
 }
 
 async fn post_v1(

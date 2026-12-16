@@ -29,8 +29,8 @@ impl AppState {
     /// API. Only that route reaches Antigravity accounts: Google bans an
     /// account used outside Antigravity, so another dialect goes to another
     /// provider of the model or is refused with [`ANTIGRAVITY_GEMINI_ONLY`].
-    /// An `owner` (the account that signed a Gemini history) is the only
-    /// candidate, even while it rests.
+    /// An `owner` (the account that signed a Gemini history) goes first
+    /// while it can serve; once it cannot, the history moves to the others.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn candidates_with_owner(
         &self,
@@ -93,12 +93,12 @@ impl AppState {
                 continue;
             }
             let (eligible, resting) = request
-                .pool(provider, route.as_deref(), owner, &mut held_back)
+                .pool(provider, route.as_deref(), &mut held_back)
                 .await;
             if eligible.is_empty() {
                 continue;
             }
-            let ordered = self.order_pool(
+            let mut ordered = self.order_pool(
                 provider,
                 pool,
                 session,
@@ -107,16 +107,19 @@ impl AppState {
                 request.now.unix_timestamp(),
                 advance_rotation,
             );
+            // A signed history stays where it was signed while it can: moving
+            // it costs the reasoning its signatures carry.
+            if !resting
+                && let Some(at) = owner.and_then(|id| ordered.iter().position(|(a, _)| a.id == id))
+            {
+                ordered[..=at].rotate_right(1);
+            }
             return Ok((model.into(), ordered, resting));
         }
         if let Some((pool, reset)) = held_back {
             return Err(share_refusal(&pool, reset));
         }
-        let lifted = match owner {
-            None => request.limits_lift(&pools, &config).await,
-            Some(_) => None,
-        };
-        Err(match lifted {
+        Err(match request.limits_lift(&pools, &config).await {
             Some(until) => resting_refusal(until),
             None => "no available subscription for this model; connect an account or wait for its quota reset".into(),
         })
@@ -426,19 +429,18 @@ impl Eligibility<'_> {
         &self,
         provider: SubscriptionProvider,
         route: Option<&str>,
-        owner: Option<&str>,
         held_back: &mut Option<(String, i64)>,
     ) -> (Vec<(AccountCredential, Candidate)>, bool) {
         let accounts = self.state.accounts.accounts_for_pool(provider, route).await;
         let mut available = Vec::new();
         let mut resting = Vec::new();
         for account in accounts {
-            if !self.offers(&account, owner) {
+            if !self.offers(&account) {
                 continue;
             }
-            match self.evaluate(&account, owner.is_some()).await {
+            match self.evaluate(&account).await {
                 Ok(candidate) => {
-                    let pool = if owner.is_none() && account.resting_for(self.model, self.now) {
+                    let pool = if account.resting_for(self.model, self.now) {
                         &mut resting
                     } else {
                         &mut available
@@ -537,25 +539,13 @@ impl Eligibility<'_> {
         Some(lifted)
     }
 
-    fn offers(&self, account: &AccountCredential, owner: Option<&str>) -> bool {
-        if let Some(owner) = owner {
-            return account.id == owner
-                && account.offers_model(self.model)
-                && matches!(
-                    account.status_at(self.now),
-                    "ready" | "error" | "cooldown" | "exhausted"
-                );
-        }
+    fn offers(&self, account: &AccountCredential) -> bool {
         account.serves_at(self.model, self.now)
             && (matches!(account.status_for(self.model, self.now), "ready" | "error")
                 || account.resting_for(self.model, self.now))
     }
 
-    async fn evaluate(
-        &self,
-        account: &AccountCredential,
-        owner: bool,
-    ) -> Result<Candidate, Exclusion> {
+    async fn evaluate(&self, account: &AccountCredential) -> Result<Candidate, Exclusion> {
         use Exclusion::*;
         if self.client.is_some_and(|c| !c.may_use(account))
             || !self.state.serves(&account.id, self.model, account.provider)
@@ -581,8 +571,7 @@ impl Eligibility<'_> {
         // A successful response can report zero before credits are known.
         let use_snapshot_exhaustion = account.provider != SubscriptionProvider::Codex
             || account.quota.last_observation_at.is_none();
-        if !owner
-            && use_snapshot_exhaustion
+        if use_snapshot_exhaustion
             && quota
                 .as_ref()
                 .is_some_and(|q| q.window_exhausted(self.now) && !q.usable_credits())

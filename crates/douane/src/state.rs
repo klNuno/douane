@@ -50,6 +50,8 @@ pub struct AppState {
     pub socket_heartbeat_ms: std::sync::atomic::AtomicU64,
     pub scheduler: Mutex<Scheduler>,
     pub affinity: Mutex<crate::affinity::Affinity>,
+    /// The account that signed each Gemini thought signature douane relayed.
+    pub(crate) signatures: Mutex<crate::gemini_signatures::Signatures>,
     pub management_token: Option<String>,
     pub config_write: tokio::sync::Mutex<()>,
     /// Which quota readings go to the pool chart history.
@@ -147,6 +149,7 @@ impl AppState {
             socket_heartbeat_ms: std::sync::atomic::AtomicU64::new(25_000),
             scheduler: Mutex::new(Scheduler::default()),
             affinity: Mutex::new(crate::affinity::Affinity::default()),
+            signatures: Mutex::new(Default::default()),
             management_token,
             config_write: tokio::sync::Mutex::new(()),
             quota_sampler: Default::default(),
