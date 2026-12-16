@@ -33,6 +33,10 @@ base64.workspace = true
 include_dir.workspace = true
 tokio-tungstenite.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+listenfd = "1.0.2"
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
