@@ -1376,9 +1376,18 @@ impl Clients {
             return snapshot;
         }
         let holder = holders.iter().any(|(id, _)| id == &client.id);
-        // A whole share caps nothing below the account: show it raw rather
-        // than an estimate a newer reading has not bounded yet.
-        if client.borrows.is_empty()
+        // A whole share caps nothing below the account unless the client
+        // borrows through it, as in `budget`: show it raw rather than an
+        // estimate a newer reading has not bounded yet.
+        let borrowing = client
+            .borrows
+            .values()
+            .any(|borrow| borrow.home == snapshot.account_id)
+            || self.usage().windows.iter().any(|window| {
+                window.account_id == snapshot.account_id
+                    && window.charged.get(&client.id).is_some_and(|c| *c > 1e-9)
+            });
+        if !borrowing
             && holders
                 .iter()
                 .any(|(id, share)| id == &client.id && *share >= 100.0 - 1e-9)
@@ -1626,6 +1635,49 @@ mod tests {
             left > 40.0,
             "the week's remainder is back in view, got {left}"
         );
+    }
+
+    #[test]
+    fn a_whole_share_shows_an_estimate_only_while_borrowing_through_its_account() {
+        let (_dir, clients) = clients();
+        let make = |name: &str, shares: &[(&str, f64)], borrow: (&str, &str)| {
+            clients
+                .create(ClientPatch {
+                    account_shares: Some(shares.iter().map(|(a, s)| ((*a).into(), *s)).collect()),
+                    borrows: Some(
+                        [(
+                            borrow.0.to_owned(),
+                            Borrow {
+                                home: borrow.1.into(),
+                                scale: 1.0,
+                            },
+                        )]
+                        .into(),
+                    ),
+                    ..named(name)
+                })
+                .unwrap()
+                .0
+        };
+        // Borrows elsewhere, against another home: nothing is charged to a.
+        let roams = make("roams", &[("a", 100.0), ("h", 50.0)], ("b", "h"));
+        // Borrows with a as its home: its share of a is a real cap.
+        let home = make("home", &[("a", 100.0)], ("c", "a"));
+        let reset = NOW + 3 * 86_400;
+        let read = |used, t| observed_at(snapshot("a", used, reset), NOW + t);
+        clients.observe(&read(56.0, 0), NOW);
+        clients.call_ended("a", Some(&roams.id), 1.0);
+        clients.observe(&read(57.0, 1), NOW + 1);
+        clients.call_ended("a", Some(&roams.id), 120.0);
+        let left = |c: &Client| {
+            clients
+                .client_view(c, read(57.0, 1), "claude", NOW + 2, 0)
+                .windows[0]
+                .remaining_percent
+                .unwrap()
+        };
+        assert_eq!(left(&roams), 43.0);
+        assert!(left(&home) < 43.0, "a borrower through a sees the estimate");
     }
 
     #[test]
