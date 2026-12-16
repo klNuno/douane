@@ -1376,6 +1376,15 @@ impl Clients {
             return snapshot;
         }
         let holder = holders.iter().any(|(id, _)| id == &client.id);
+        // A whole share caps nothing below the account: show it raw rather
+        // than an estimate a newer reading has not bounded yet.
+        if client.borrows.is_empty()
+            && holders
+                .iter()
+                .any(|(id, share)| id == &client.id && *share >= 100.0 - 1e-9)
+        {
+            return snapshot;
+        }
         let release = release.into();
         let weekly_free = snapshot.longest_window_ends_within(release.before_reset, now);
         let account = snapshot.account_id.clone();
@@ -1599,6 +1608,8 @@ mod tests {
         };
         let replay = read(57.0, 1);
         assert_eq!(blocks(&whole, &replay), None);
+        let shown = clients.client_view(&whole, replay.clone(), "claude", NOW + 2, 0);
+        assert_eq!(shown.windows[0].remaining_percent, Some(43.0));
         // A partial holder is still held to its own share by the estimate.
         clients.call_ended("a", Some(&part.id), 12.0);
         assert_eq!(blocks(&part, &replay), Some(reset));
