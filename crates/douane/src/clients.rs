@@ -262,6 +262,10 @@ struct Usage {
     /// Points each window rose for the token weight that explained it, by
     /// (account, kind): what a unit of weight costs on that window.
     rates: BTreeMap<(String, &'static str), (f64, f64)>,
+    /// Pending weight a newer reading of an account-wide window showed
+    /// without a rise, by (account, kind): together those calls cost less
+    /// than one point. Kept apart from `pending`, which the next rise needs.
+    flat_weight: BTreeMap<(String, &'static str), f64>,
     /// Calls running, by the ticket [`Clients::call_started_on`] gave them.
     open: BTreeMap<u64, OpenCall>,
     next_ticket: u64,
@@ -293,7 +297,15 @@ impl Usage {
         if weight <= 0.0 || points <= 0.0 {
             return BTreeMap::new();
         }
-        let rate = points / weight;
+        // A rate learned from one rounded tick can price a light call at a
+        // whole point. On 2026-12-16 that estimate held a full share at 100 %
+        // for two hours while the account week stayed at 57 %, and the
+        // refused client never made the call that would have corrected it.
+        // A newer flat reading caps those calls at one point together.
+        let rate = match self.flat_weight.get(&key) {
+            Some(&flat) if flat > 0.0 => (points / weight).min(1.0 / flat),
+            _ => points / weight,
+        };
         let paid = self.paid.get(&key);
         pending
             .iter()
@@ -988,13 +1000,9 @@ impl Clients {
                     continue;
                 }
             };
+            let previous = window.observed_at.as_deref().and_then(parse_timestamp);
             if let Some(observed_at) = observed_at {
-                if window
-                    .observed_at
-                    .as_deref()
-                    .and_then(parse_timestamp)
-                    .is_some_and(|previous| observed_at < previous)
-                {
+                if previous.is_some_and(|previous| observed_at < previous) {
                     continue;
                 }
                 if window.observed_at.as_deref() != Some(snapshot.updated_at.as_str()) {
@@ -1024,6 +1032,20 @@ impl Clients {
                 usage.dirty = true;
             }
             let delta = reading.used - window.used;
+            // Family meters can stay stale for a day while calls go on, so
+            // only account-wide readings bound the estimate when flat.
+            if new_window || delta > 1e-9 {
+                usage.flat_weight.remove(&key);
+            } else if kind_family(reading.kind).is_none()
+                && observed_at > previous
+                && snapshot.error.is_none()
+            {
+                if let Some(pending) = usage.pending.get(&key) {
+                    usage
+                        .flat_weight
+                        .insert(key.clone(), pending.values().sum());
+                }
+            }
             // A slightly lower reading is the other source's rounding: the
             // highest reading stays the base, so an oscillation counts once.
             if delta <= 1e-9 {
@@ -1113,6 +1135,7 @@ impl Clients {
         let before = usage.windows.len();
         usage.windows.retain(|w| existing.contains(&w.account_id));
         usage.pending.retain(|(id, _), _| existing.contains(id));
+        usage.flat_weight.retain(|(id, _), _| existing.contains(id));
         usage.paid.retain(|(id, _), _| existing.contains(id));
         for credits in usage.credits.values_mut() {
             credits.retain(|(id, _), _| existing.contains(id));
@@ -1222,11 +1245,14 @@ impl Clients {
         let physical = (100.0 - reading.used - unseen.values().sum::<f64>()).max(0.0);
         let overbooked = holders.iter().map(|(_, s)| s).sum::<f64>() > 100.0 + 1e-9;
         // A borrower is held to its own share: the home week it was charged
-        // for stays free for the other holders.
-        let cap = if reading.kind == "five-hour" || overbooked || charged_by(me) > 1e-9 {
+        // for stays free for the other holders. A whole share caps nothing
+        // the account does not: physical exhaustion is the scheduler's.
+        let borrowing = charged_by(me) > 1e-9;
+        let cap = if reading.kind == "five-hour" || overbooked || borrowing {
             holders
                 .iter()
                 .find(|(id, _)| id == me)
+                .filter(|(_, s)| borrowing || *s < 100.0 - 1e-9)
                 .map(|(_, s)| (s - mine).max(0.0))
         } else {
             None
@@ -1471,6 +1497,156 @@ mod tests {
             clients.share_blocks(Some(&unshared), &account("a"), Some(&full), NOW, 0),
             Some(reset - 86_400)
         );
+    }
+
+    #[test]
+    fn fresh_weekly_readings_bound_a_rate_learned_from_one_tick() {
+        let (_dir, clients) = clients();
+        let holder = |name: &str, percent| {
+            clients
+                .create(ClientPatch {
+                    shares: Some([("claude".into(), percent)].into()),
+                    ..named(name)
+                })
+                .unwrap()
+                .0
+        };
+        let big = holder("big", 95.0);
+        let small = holder("small", 10.0);
+        let reset = NOW + 3 * 86_400;
+        let read = |used, t| observed_at(snapshot("a", used, reset), NOW + t);
+        clients.observe(&read(56.0, 0), NOW);
+        clients.call_ended("a", Some(&big.id), 1.0);
+        let tick = read(57.0, 1);
+        clients.observe(&tick, NOW + 1);
+        clients.call_ended("a", Some(&big.id), 44.0);
+        clients.observe(&tick, NOW + 2);
+        let left = |c: &Client, q| {
+            clients.client_view(c, q, "claude", NOW + 3, 0).windows[0]
+                .remaining_percent
+                .unwrap()
+        };
+        // A replay of the old reading says nothing about the newer calls.
+        assert_eq!(left(&big, tick), 0.0);
+        let fresh = read(57.0, 3);
+        clients.observe(&fresh, NOW + 3);
+        assert!(left(&big, fresh.clone()) > 0.0);
+        assert_eq!(
+            clients.share_blocks(Some(&big), &account("a"), Some(&fresh), NOW + 3, 0),
+            None
+        );
+        // Keep the weights for the actual rise, including calls by another holder.
+        clients.call_ended("a", Some(&small.id), 44.0);
+        let next = read(59.0, 4);
+        clients.observe(&next, NOW + 4);
+        let report = clients.usage_report(NOW);
+        assert_eq!(report[0].clients[&big.id], 2.0);
+        assert_eq!(report[0].clients[&small.id], 1.0);
+    }
+
+    #[test]
+    fn stale_weekly_estimate_cannot_exhaust_a_full_share() {
+        let (_dir, clients) = clients();
+        let holder = |name: &str, percent| {
+            clients
+                .create(ClientPatch {
+                    shares: Some([("claude".into(), percent)].into()),
+                    ..named(name)
+                })
+                .unwrap()
+                .0
+        };
+        let big = holder("big", 100.0);
+        let small = holder("small", 10.0);
+        let reset = NOW + 3 * 86_400;
+        clients.observe(&snapshot("a", 0.0, reset), NOW);
+        clients.call_ended("a", Some(&big.id), 57.0);
+        let q = snapshot("a", 57.0, reset);
+        clients.observe(&q, NOW);
+        clients.call_ended("a", Some(&big.id), 44.0);
+        let blocked = |c| clients.share_blocks(Some(c), &account("a"), Some(&q), NOW, 0);
+        assert_eq!(blocked(&big), None);
+        clients.call_ended("a", Some(&small.id), 10.0);
+        assert_eq!(blocked(&small), Some(reset));
+    }
+
+    #[test]
+    fn a_light_tick_cannot_hold_a_whole_share_until_the_weekly_reset() {
+        // 2026-12-16: one client held 100 % of an account, another 10 %. A
+        // tick learned from a light call priced each later call at a whole
+        // point, so the whole share was refused until the reset with 43 % of
+        // the week left.
+        let (_dir, clients) = clients();
+        let holder = |name: &str, percent| {
+            clients
+                .create(ClientPatch {
+                    account_shares: Some([("a".into(), percent)].into()),
+                    ..named(name)
+                })
+                .unwrap()
+                .0
+        };
+        let whole = holder("whole", 100.0);
+        let part = holder("part", 10.0);
+        let reset = NOW + 3 * 86_400;
+        let read = |used, t| observed_at(snapshot("a", used, reset), NOW + t);
+        clients.observe(&read(56.0, 0), NOW);
+        clients.call_ended("a", Some(&whole.id), 1.0);
+        clients.observe(&read(57.0, 1), NOW + 1);
+        clients.call_ended("a", Some(&whole.id), 120.0);
+        let blocks = |c: &Client, q: &QuotaSnapshot| {
+            clients.share_blocks(Some(c), &account("a"), Some(q), NOW + 2, 0)
+        };
+        let replay = read(57.0, 1);
+        assert_eq!(blocks(&whole, &replay), None);
+        // A partial holder is still held to its own share by the estimate.
+        clients.call_ended("a", Some(&part.id), 12.0);
+        assert_eq!(blocks(&part, &replay), Some(reset));
+        // A newer flat reading proves those calls cost under one point.
+        let fresh = read(57.0, 2);
+        clients.observe(&fresh, NOW + 2);
+        assert_eq!(blocks(&part, &fresh), None);
+        let left = clients
+            .client_view(&whole, fresh, "claude", NOW + 2, 0)
+            .windows[0]
+            .remaining_percent
+            .unwrap();
+        assert!(
+            left > 40.0,
+            "the week's remainder is back in view, got {left}"
+        );
+    }
+
+    #[test]
+    fn a_flat_five_hour_reading_bounds_a_rate_learned_from_one_tick() {
+        let (_dir, clients) = clients();
+        let half = clients
+            .create(ClientPatch {
+                account_shares: Some([("a".into(), 50.0)].into()),
+                ..named("half")
+            })
+            .unwrap()
+            .0;
+        let weekly_reset = NOW + 3 * 86_400;
+        let reset = NOW + 3 * 3600;
+        let read = |used, t| {
+            let mut q = snapshot("a", 20.0, weekly_reset);
+            let mut short = snapshot("a", used, reset).windows.remove(0);
+            short.id = "five-hour".into();
+            q.windows.push(short);
+            observed_at(q, NOW + t)
+        };
+        clients.observe(&read(19.0, 0), NOW);
+        clients.call_ended("a", Some(&half.id), 1.0);
+        clients.observe(&read(20.0, 1), NOW + 1);
+        clients.call_ended("a", Some(&half.id), 60.0);
+        let blocks = |q: &QuotaSnapshot| {
+            clients.share_blocks(Some(&half), &account("a"), Some(q), NOW + 2, 0)
+        };
+        assert_eq!(blocks(&read(20.0, 1)), Some(reset));
+        let fresh = read(20.0, 2);
+        clients.observe(&fresh, NOW + 2);
+        assert_eq!(blocks(&fresh), None);
     }
 
     #[test]
