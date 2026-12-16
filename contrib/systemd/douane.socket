@@ -2,8 +2,8 @@
 Description=Douane HTTP listener
 
 [Socket]
-# Match the numeric address in [server].listen. Keep this socket running
-# when restarting douane.service so new connections can queue during startup.
+# Match [server].listen exactly. A bare port may bind [::] instead of IPv4.
+# Keep this socket running when restarting douane.service.
 ListenStream=127.0.0.1:8787
 Accept=no
 
