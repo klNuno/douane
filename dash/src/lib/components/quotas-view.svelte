@@ -1,6 +1,7 @@
 <script lang="ts">
 	import QuotaPool, { type FutureUsage, type PoolMode } from './quota-pool.svelte';
 	import PoolControls from './pool-controls.svelte';
+	import Coins from '@lucide/svelte/icons/coins';
 	import Search from '@lucide/svelte/icons/search';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 	import ProviderMark from './provider-mark.svelte';
@@ -8,7 +9,7 @@
 	import PrivateEmail from './private-email.svelte';
 	import AccountResets from './account-resets.svelte';
 	import EmptyState from './empty-state.svelte';
-	import { accountMark, providerName, formatDate, resetLabel, creditValue, usageLabel, privateLabel, accountStatus, accountWarning, type Account, type Quota, type Settings, type Provider, type HistorySeries, management } from '$lib/management';
+	import { accountMark, providerName, formatDate, resetLabel, creditValue, usageLabel, privateLabel, accountStatus, accountWarning, type Account, type ApiCredit, type Quota, type Settings, type Provider, type HistorySeries, management } from '$lib/management';
 	import { addDays, day, midnight } from '$lib/pool-format';
 	import { historyRequests } from '$lib/pool';
 	import { t } from '$lib/i18n.svelte';
@@ -20,12 +21,35 @@
 	const order = ['claude', 'codex', 'opencode_go', 'xai'];
 	// A compatible endpoint can have a billing API even though its group has no shared quota API.
 	let unreported = $derived(new Set(providers.filter(p => !p.quota).map(p => p.id)));
-	// Disabled accounts and those hidden in Accounts stay off this page, pool included.
+	// Only active, visible accounts contribute to native quotas and pools.
 	let shown = $derived(accounts.filter(a => a.enabled && !hiddenAccountIds.has(a.id)));
 	let supported = $derived(shown.filter(a => a.quota_supported ?? !unreported.has(a.provider)));
-	let providerIds = $derived([...new Set(supported.map(a => a.provider))].sort((a, b) => (order.indexOf(a) < 0 ? 99 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 99 : order.indexOf(b)) || providerName(a).localeCompare(providerName(b))));
-	let filtered = $derived(supported.filter(a => (provider === 'all' || !providerIds.includes(provider) || a.provider === provider) && `${a.name} ${a.email ?? ''}`.toLowerCase().includes(search.toLowerCase())).sort((a,b) => sort === 'remaining' ? (remaining(a.id) ?? 101) - (remaining(b.id) ?? 101) : a.name.localeCompare(b.name)));
-	let groups = $derived(providerIds.map(id => ({ id, accounts: filtered.filter(a => a.provider === id) })).filter(group => group.accounts.length));
+	const apiTab = 'api-credits';
+	let now = $state(Date.now());
+	function reading(credit?: ApiCredit) {
+		const expired = !!credit?.expires_at && Date.parse(credit.expires_at) <= now;
+		const balance = credit?.remaining_usd;
+		const limit = credit?.limit_usd;
+		const percent = expired || balance === 0 ? 0 : balance != null && limit ? 100 * balance / limit : null;
+		const label = expired ? t('grants.expired') : balance == null ? t('grants.unknown') :
+			limit ? t('grants.balance', { remaining: creditValue(balance, 'USD'), limit: creditValue(limit, 'USD') }) : creditValue(balance, 'USD');
+		return { credit, percent, label, expired };
+	}
+	// A stored balance belongs to the account even if its API key is disabled.
+	let grants = $derived(accounts.filter(a => !hiddenAccountIds.has(a.id) && (
+		settings?.api_credits?.[a.id] || (a.provider === 'openai_compatible' && ['claude', 'openai'].includes(accountMark(a)))
+	)));
+	let nativeIds = $derived([...new Set(supported.map(a => a.provider))].sort((a, b) => (order.indexOf(a) < 0 ? 99 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 99 : order.indexOf(b)) || providerName(a).localeCompare(providerName(b))));
+	let providerIds = $derived(grants.length ? [...nativeIds, apiTab] : nativeIds);
+	let all = $derived(provider === 'all' || !providerIds.includes(provider));
+	function matches(a: Account) {
+		return `${a.name} ${a.email ?? ''}`.toLowerCase().includes(search.toLowerCase());
+	}
+	let filtered = $derived(supported.filter(a => (all || a.provider === provider) && matches(a)).sort((a,b) => sort === 'remaining' ? (remaining(a.id) ?? 101) - (remaining(b.id) ?? 101) : a.name.localeCompare(b.name)));
+	let groups = $derived(nativeIds.map(id => ({ id, accounts: filtered.filter(a => a.provider === id) })).filter(group => group.accounts.length));
+	let filteredGrants = $derived((all || provider === apiTab ? grants : []).filter(matches)
+		.map(account => ({ account, ...reading(settings?.api_credits?.[account.id]) }))
+		.sort((a,b) => sort === 'remaining' ? (a.percent ?? 101) - (b.percent ?? 101) : a.account.name.localeCompare(b.account.name)));
 	// A disabled or empty paid balance (Claude extra usage off) is noise on a display-only page.
 	const shownCredits = (quota?: Quota) => quota?.credits?.filter(c => c.enabled !== false && (c.unlimited || c.remaining != null || !!c.used)) ?? [];
 	// Tabs go to their own row only when the line cannot hold them (many providers, or an open search), so none is ever cut.
@@ -46,11 +70,10 @@
 	// Pool chart: options, a 14-day range (4 days back) and the recorded history behind it.
 	let showPool = $derived(!!settings?.show_provider_pace && groups.some(group => group.id !== 'openai_compatible'));
 	let mode = $state<PoolMode>('remaining'), burnHours = $state(3), future = $state<FutureUsage>('same'), showAccounts = $state(false), offset = $state(0);
-	let now = $state(Date.now());
 	let rangeStart = $derived(addDays(midnight(now), -4 + 7 * offset));
 	let rangeEnd = $derived(addDays(rangeStart, 14));
 	let history = $state.raw<HistorySeries[]>([]), historyError = $state('');
-	$effect(() => { if (!showPool) return; const timer = setInterval(() => now = Date.now(), 60_000); return () => clearInterval(timer); });
+	$effect(() => { if (!showPool && !grants.length) return; const timer = setInterval(() => now = Date.now(), 60_000); return () => clearInterval(timer); });
 	// Refetch on mount, when the range moves and after each quota refresh (a new quotas list); a stale answer is aborted.
 	$effect(() => {
 		if (!showPool) return;
@@ -91,16 +114,16 @@
 	{#if providerIds.length > 1}
 		<div class="provider-tabs" aria-label={t('quotas.filter')} bind:this={tabs}>
 			<button class:active={provider === 'all'} onclick={() => provider = 'all'} aria-pressed={provider === 'all'}>{t('quotas.all')}</button>
-			{#each providerIds as id (id)}<button class:active={provider === id} onclick={() => provider = id} aria-pressed={provider === id}><ProviderMark provider={id} size={20}/>{providerName(id)}</button>{/each}
+			{#each providerIds as id (id)}<button class:active={provider === id} onclick={() => provider = id} aria-pressed={provider === id}>{#if id === apiTab}<Coins size={20}/>{t('grants.title')}{:else}<ProviderMark provider={id} size={20}/>{providerName(id)}{/if}</button>{/each}
 		</div>
 	{/if}
-	<div class="quota-filters" bind:clientWidth={filtersWidth} bind:this={filters}><label class="search-input" class:filled={!!search} bind:this={searchLabel} onfocusin={() => searchFocused = true} onfocusout={() => { if (!pressing) searchFocused = false; }}><Search size={17}/><input type="search" placeholder={t('quotas.search')} aria-label={t('common.searchAccount')} bind:value={search}/></label><select aria-label={t('quotas.sort')} bind:value={sort}><option value="name">{t('quotas.byName')}</option><option value="remaining">{t('quotas.byRemaining')}</option></select><button class="button refresh-button" disabled={!!busy || !supported.length} onclick={() => refresh()} title={t('quotas.refresh')} aria-label={t('quotas.refresh')}><RefreshCw size={17} class={busy === 'quotas' ? 'spinning' : ''}/></button></div>
+	<div class="quota-filters" bind:clientWidth={filtersWidth} bind:this={filters}><label class="search-input" class:filled={!!search} bind:this={searchLabel} onfocusin={() => searchFocused = true} onfocusout={() => { if (!pressing) searchFocused = false; }}><Search size={17}/><input type="search" placeholder={t('quotas.search')} aria-label={t('common.searchAccount')} bind:value={search}/></label><select aria-label={t('quotas.sort')} bind:value={sort}><option value="name">{t('quotas.byName')}</option><option value="remaining">{t('quotas.byRemaining')}</option></select><button class="button refresh-button" disabled={!!busy || !supported.length || (!all && provider === apiTab)} onclick={() => refresh()} title={t('quotas.refresh')} aria-label={t('quotas.refresh')}><RefreshCw size={17} class={busy === 'quotas' ? 'spinning' : ''}/></button></div>
 </header>
 
 {#if !accounts.length}<section class="ledger"><EmptyState title={t('common.noAccountConnected')} description={t('quotas.emptyDescription')} action={t('nav.setupTool')} onclick={setup ?? manageAccounts}/></section>
-{:else if !shown.length}<section class="ledger"><EmptyState title={t('quotas.allHidden')} description={t('quotas.allHiddenDescription')} action={t('nav.accounts')} onclick={manageAccounts}/></section>
-{:else if !supported.length}<section class="ledger"><EmptyState title={t('quotas.notReported')} description={t('quotas.noSupportedAccounts')} action={t('nav.accounts')} onclick={manageAccounts}/></section>
-{:else if !filtered.length}<section class="ledger"><EmptyState title={t('common.noMatchingAccount')} description={t('common.tryOtherName')}/></section>
+{:else if !shown.length && !grants.length}<section class="ledger"><EmptyState title={t('quotas.allHidden')} description={t('quotas.allHiddenDescription')} action={t('nav.accounts')} onclick={manageAccounts}/></section>
+{:else if !supported.length && !grants.length}<section class="ledger"><EmptyState title={t('quotas.notReported')} description={t('quotas.noSupportedAccounts')} action={t('nav.accounts')} onclick={manageAccounts}/></section>
+{:else if !filtered.length && !filteredGrants.length}<section class="ledger"><EmptyState title={t('common.noMatchingAccount')} description={t('common.tryOtherName')}/></section>
 {:else}
 	{#if showPool}<PoolControls bind:mode bind:burnHours bind:future bind:showAccounts range={t('pool.range', { from: day(rangeStart), to: day(rangeEnd - 1) })} today={offset === 0} shift={weeks => offset = weeks == null ? 0 : offset + weeks} error={historyError}/>{/if}
 	<div class="provider-groups">
@@ -126,6 +149,29 @@
 				</div>
 			</section>
 		{/each}
+		{#if filteredGrants.length}
+			<section class="provider-group" aria-label={t('grants.title')}>
+				<header class="provider-heading"><Coins size={25}/><h2>{t('grants.title')}</h2><span>{t(filteredGrants.length === 1 ? 'common.accountCount.one' : 'common.accountCount.other', { count: filteredGrants.length })}</span></header>
+				<div class="ledger">
+					{#each filteredGrants as { account, credit, label, percent, expired } (account.id)}
+						<article class="quota-row grant-row">
+							<div class="account-identity">
+								<h3 class="account-title"><ProviderMark provider={accountMark(account)} size={18}/>{privateLabel(account.name)}</h3>
+								{#if !account.enabled}<span class="state-badge inactive"><span class="status-pip"></span>{t('common.disabled')}</span>{/if}
+							</div>
+							<div class="quota-details">
+								<QuotaMeter value={percent} {label}/>
+								{#if credit}
+									<p class="reset-date">{t('grants.recorded', { date: formatDate(credit.observed_at) })}
+										{#if credit.expires_at && !expired} · {t('grants.expires', { date: formatDate(credit.expires_at) })}{/if}
+									</p>
+								{/if}
+							</div>
+						</article>
+					{/each}
+				</div>
+			</section>
+		{/if}
 	</div>
 {/if}
 
@@ -157,6 +203,8 @@
 	.provider-heading h2 { font-family: var(--font-display); font-size: 23px; font-weight: 600; }
 	.provider-heading>span { margin-left: auto; font-size: 15px; color: var(--muted); }
 	.quota-row { display: grid; grid-template-columns: minmax(220px,.8fr) minmax(320px,1.8fr) auto; gap: 26px; padding: 25px 24px; border-bottom: 1px solid var(--border); align-items: center; }
+	.grant-row .quota-details { grid-column: 2/-1; }
+	.grant-row .state-badge { margin-top: 6px; }
 	.quota-row:last-child { border-bottom: 0; }
 	.account-identity { min-width: 0; }
 	.account-plan { color: var(--muted); font-size: 15px; margin: 4px 0; }
@@ -176,5 +224,5 @@
 	@media(max-width:1250px) { .quota-row { grid-template-columns: minmax(190px,.7fr) minmax(260px,1.3fr); gap: 22px; }.account-state { grid-column: 1/-1; margin-top: -8px; } }
 	.account-title :global(.provider-mark) { display: inline-flex; margin-right: 7px; vertical-align: -3px; }
 	.account-title { font-size: 17px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
-	@media(max-width:650px) { .quota-filters { gap: 6px; }.quota-filters select { width: 120px; padding: 0 8px; }.provider-groups { gap: 24px; }.provider-heading h2 { font-size: 22px; }.quota-row { grid-template-columns: 1fr; gap: 18px; padding: 18px; }.quota-windows { grid-template-columns: 1fr; gap: 20px; }.account-state { grid-column: auto; justify-content: flex-start; margin-top: 0; }.credit-window>div { flex-wrap: wrap; } }
+	@media(max-width:650px) { .grant-row .quota-details { grid-column: auto; }.quota-filters { gap: 6px; }.quota-filters select { width: 120px; padding: 0 8px; }.provider-groups { gap: 24px; }.provider-heading h2 { font-size: 22px; }.quota-row { grid-template-columns: 1fr; gap: 18px; padding: 18px; }.quota-windows { grid-template-columns: 1fr; gap: 20px; }.account-state { grid-column: auto; justify-content: flex-start; margin-top: 0; }.credit-window>div { flex-wrap: wrap; } }
 </style>

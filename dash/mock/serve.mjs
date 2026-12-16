@@ -19,6 +19,7 @@ const account = (id, provider, name, extra = {}) => ({
 });
 const tier = (id, label, multiplier = null, default_weight = null) => ({ id, label, multiplier, ...(default_weight ? { default_weight } : {}), source: 'provider_usage' });
 const accounts = [
+	account('acc-publishing', 'openai_compatible', 'Publishing', { base_url: 'https://api.anthropic.com/v1', enabled: false, status: 'disabled', quota_supported: false }),
 	account('acc-claude-home', 'claude', 'Home', { email: 'alex@example.com', subscription: tier('ultra', 'Claude Ultra', 20), reserve_percent: 5 }),
 	account('acc-claude-work', 'claude', 'Work', { email: 'alex.work@example.com', subscription: tier('ultra', 'Claude Ultra', 20) }),
 	account('acc-claude-studio', 'claude', 'Studio', { email: 'studio@example.com', subscription: tier('ultra', 'Claude Ultra', 20) }),
@@ -232,6 +233,12 @@ const summary = {
 	cache_read_tokens: 1_510_000_000, cache_write_tokens: 21_000_000, client_api_base_url: 'http://127.0.0.1:8787/v1'
 };
 const settings = {
+	api_credits: {
+		'acc-claude-home': { observed_at: ago(12), expires_at: at(192), remaining_usd: 152.48, limit_usd: 200 },
+		'acc-publishing': { observed_at: ago(20), expires_at: at(264), remaining_usd: 96.72, limit_usd: 200 },
+		'acc-codex': { observed_at: ago(7), remaining_usd: 0, limit_usd: 100 },
+		'acc-claude-studio': { observed_at: ago(10) }
+	},
 	strategy: 'smart', quota_refresh_seconds: 300, free_before_reset_hours: 6, request_timeout_seconds: 180, default_provider: null,
 	provider_strategies: { claude: 'reset-first' }, account_order: {}, keep_fable: false, quota_display: {}, quota_windows: {}, show_provider_pace: process.env.MOCK_PACE === '1', plan_weights: {}
 };

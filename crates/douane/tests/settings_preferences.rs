@@ -93,3 +93,28 @@ async fn plan_weights_persist_per_provider_plan_and_reject_nonsense() {
     let (_, settings) = patch(&app, json!({"quota_refresh_seconds":600})).await;
     assert_eq!(settings["plan_weights"]["claude"]["pro"], 1.0);
 }
+
+#[tokio::test]
+async fn api_credit_readings_persist_until_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("douane.toml");
+    let mut config = Config::default();
+    config.server.auth_dir = directory.path().join("auth");
+    config.server.database = directory.path().join("calls.sqlite");
+    let app = douane::router(AppState::new(config, Some(path.clone())).unwrap());
+    let reading = json!({"observed_at":"2026-01-01T00:00:00Z","remaining_usd":0.0});
+    assert_eq!(
+        patch(&app, json!({"api_credits":{"sample":reading}}))
+            .await
+            .0,
+        200
+    );
+    let invalid = json!({"api_credits":{"sample":{"observed_at":"bad"}}});
+    assert_eq!(patch(&app, invalid).await.0, 400);
+    let (_, settings) = patch(&app, json!({"quota_refresh_seconds":600})).await;
+    assert_eq!(settings["api_credits"]["sample"]["remaining_usd"], 0.0);
+    let saved = Config::load(&path).unwrap().settings;
+    assert_eq!(saved.api_credits["sample"].remaining_usd, Some(0.0));
+    assert_eq!(patch(&app, json!({"api_credits":{}})).await.0, 200);
+    assert!(Config::load(&path).unwrap().settings.api_credits.is_empty());
+}
