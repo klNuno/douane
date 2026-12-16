@@ -18,8 +18,7 @@ struct Cli {
     #[arg(long)]
     check: bool,
 }
-#[tokio::main(worker_threads = 4)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -40,7 +39,6 @@ async fn main() -> Result<()> {
         config.server.auth_dir = auth_dir;
     }
     config.settings.validate()?;
-    let listen = config.server.listen.clone();
     if cli.check {
         if let Some(name) = &config.server.management_token_env {
             std::env::var(name).with_context(|| {
@@ -50,6 +48,50 @@ async fn main() -> Result<()> {
         println!("configuration valid");
         return Ok(());
     }
+    // listenfd consumes systemd's environment variables before any workers start.
+    let inherited = inherited_listener(&config.server.listen)?;
+    run(config, path, inherited)
+}
+
+#[cfg(target_os = "linux")]
+fn inherited_listener(listen: &str) -> Result<Option<std::net::TcpListener>> {
+    if std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        != Some(std::process::id())
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        std::env::var("LISTEN_FDS").as_deref() == Ok("1"),
+        "expected one systemd listening socket"
+    );
+    let socket = listenfd::ListenFd::from_env()
+        .take_tcp_listener(0)?
+        .context("missing systemd socket")?;
+    let expected: std::net::SocketAddr = listen
+        .parse()
+        .context("socket activation requires a numeric listen address")?;
+    anyhow::ensure!(
+        socket2::SockRef::from(&socket).is_listener()? && socket.local_addr()? == expected,
+        "systemd socket is not listening on {listen}"
+    );
+    socket.set_nonblocking(true)?;
+    Ok(Some(socket))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inherited_listener(_: &str) -> Result<Option<std::net::TcpListener>> {
+    Ok(None)
+}
+
+#[tokio::main(worker_threads = 4)]
+async fn run(
+    config: Config,
+    path: PathBuf,
+    inherited: Option<std::net::TcpListener>,
+) -> Result<()> {
+    let listen = config.server.listen.clone();
     let state = AppState::new(config, Some(path))?;
     state.refresh_models().await;
     // The models.dev copy is fetched at most daily, apart from the quota
@@ -94,9 +136,12 @@ async fn main() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
-    let listener = tokio::net::TcpListener::bind(&listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
+    let listener = match inherited {
+        Some(socket) => tokio::net::TcpListener::from_std(socket)?,
+        None => tokio::net::TcpListener::bind(&listen)
+            .await
+            .with_context(|| format!("binding {listen}"))?,
+    };
     let clients = state.clients.list().len();
     tracing::info!(listen=%listen,accounts=state.accounts.list().await.len(),clients,"subscription proxy ready");
     if clients == 0 {

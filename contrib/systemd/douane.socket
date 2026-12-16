@@ -1,0 +1,11 @@
+[Unit]
+Description=Douane HTTP listener
+
+[Socket]
+# Match the numeric address in [server].listen. Keep this socket running
+# when restarting douane.service so new connections can queue during startup.
+ListenStream=127.0.0.1:8787
+Accept=no
+
+[Install]
+WantedBy=sockets.target

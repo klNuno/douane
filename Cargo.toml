@@ -10,6 +10,9 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/klNuno/douane"
 
 [workspace.dependencies]
+listenfd = "1.0.2"
+# `all` carries `is_listener`, used to check an inherited socket.
+socket2 = { version = "0.6", features = ["all"] }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
