@@ -163,6 +163,17 @@ fn a_request_queued_during_graceful_shutdown_reaches_the_next_process() {
     assert!(response.starts_with("HTTP/1.1 401"), "{response}");
     first.expect_clean_exit();
 
+    // A reply from the old process must not count as a successful handoff.
+    queued.set_nonblocking(true).unwrap();
+    assert_eq!(
+        queued
+            .peek(&mut [0])
+            .expect_err("the first server answered or closed the queued connection")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    queued.set_nonblocking(false).unwrap();
+
     let mut second = start();
     response.clear();
     queued.read_to_string(&mut response).unwrap();
