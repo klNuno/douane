@@ -100,11 +100,10 @@ pub(super) fn gemini_call(path: &str) -> Option<Result<(&str, bool), &'static st
 pub(super) async fn gemini_model(
     state: &AppState,
     client: &crate::clients::Client,
-    owner: Option<&str>,
     model: &str,
     body: &Value,
 ) -> String {
-    let models = state.antigravity_catalog_for(client, owner).await;
+    let models = state.antigravity_catalog_for(client).await;
     let listed = |id: &str| models.iter().any(|m| m.upstream_id == id);
     let families: Vec<&str> = std::iter::once(model)
         .chain(model.strip_suffix("-preview"))
@@ -125,14 +124,16 @@ pub(super) async fn gemini_model(
 }
 
 /// A Gemini API client's signed history belongs to the account that signed
-/// it: the one its session was last served by. A signed turn waits for that
-/// account rather than move.
+/// it: the one its session was last served by. A signed turn goes there
+/// first, and to another account only when that one cannot serve it.
 pub(super) fn gemini_owner(state: &AppState, headers: &HeaderMap, body: &Value) -> Option<String> {
     let signed = body["contents"].as_array().is_some_and(|turns| {
         turns.iter().any(|turn| {
-            turn["parts"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|p| p.get("thoughtSignature").is_some()))
+            turn["parts"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p.get("thoughtSignature").is_some() || p.get("thought_signature").is_some()
+                })
+            })
         })
     });
     if !signed {
@@ -569,7 +570,6 @@ pub(super) struct RelayRequest {
     pub client: Option<crate::clients::Client>,
     pub model: String,
     pub session: Option<String>,
-    pub owner: Option<String>,
     pub from: Dialect,
     pub stream: bool,
     pub headers: HeaderMap,
@@ -659,8 +659,7 @@ impl RelayRequest {
                 value["prompt_cache_key"] = json!(session);
             }
             owner = gemini_owner(state, &headers, &value);
-            value["model"] =
-                json!(gemini_model(state, &client, owner.as_deref(), model, &value).await);
+            value["model"] = json!(gemini_model(state, &client, model, &value).await);
         }
         let stream = value["stream"].as_bool().unwrap_or(false);
         let hint = provider_hint(state, &value, &headers, Some(&client)).await;
@@ -693,7 +692,6 @@ impl RelayRequest {
                 client: Some(client),
                 model,
                 session,
-                owner,
                 from,
                 stream,
                 headers,
@@ -763,6 +761,22 @@ impl RelayRequest {
                 request.remove("model");
                 request.remove("stream");
                 request.remove("prompt_cache_key");
+            }
+            // Another account refuses a signature it did not make: a
+            // conversation that moved here sends only this account's own.
+            if account.provider == SubscriptionProvider::Antigravity {
+                let removed = state
+                    .signatures
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scrub(&account.id, &mut translated);
+                if removed > 0 {
+                    tracing::info!(
+                        model = %model,
+                        removed,
+                        "signatures from another account left the Gemini history"
+                    );
+                }
             }
         }
         // Chat Completions has no `output_config` or `reasoning` object: a

@@ -3,6 +3,7 @@ pub mod affinity;
 mod chat_images;
 pub mod clients;
 pub mod endpoint_metadata;
+mod gemini_signatures;
 pub mod ledger;
 pub mod management;
 pub mod models_dev;

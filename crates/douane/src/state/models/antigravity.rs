@@ -5,19 +5,17 @@ use super::{
 use crate::subscriptions::antigravity_user_agent;
 
 impl AppState {
-    /// The native rows visible to this key, optionally limited to the account
-    /// that owns a signed Gemini turn.
+    /// The native rows visible to this key.
     pub(crate) async fn antigravity_catalog_for(
         &self,
         client: &crate::clients::Client,
-        owner: Option<&str>,
     ) -> Vec<Model> {
         let accounts: Vec<_> = self
             .accounts
             .enabled_subscriptions(SubscriptionProvider::Antigravity)
             .await
             .into_iter()
-            .filter(|a| owner.is_none_or(|id| a.id == id) && client.access.allows(a))
+            .filter(|a| client.access.allows(a))
             .collect();
         let disabled = self.config.read().await.disabled_models.clone();
         let models = self.models.read().await;

@@ -520,13 +520,7 @@ impl AccountCredential {
         })
     }
 
-    pub(crate) fn blocked(&self, model: &str) -> bool {
-        let now = OffsetDateTime::now_utc();
-        self.exhaustion_for(model).any(|bucket| bucket.active(now))
-            || self.refusals_for(model, now).next().is_some()
-    }
-
-    /// A replay owner receives the latest applicable deadline locally.
+    /// The latest deadline among the limits that keep `model` out.
     pub(crate) fn retry_at(&self, model: &str) -> Option<OffsetDateTime> {
         let now = OffsetDateTime::now_utc();
         self.refusals_for(model, now)

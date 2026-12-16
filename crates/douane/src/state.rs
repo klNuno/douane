@@ -50,6 +50,8 @@ pub struct AppState {
     pub socket_heartbeat_ms: std::sync::atomic::AtomicU64,
     pub scheduler: Mutex<Scheduler>,
     pub affinity: Mutex<crate::affinity::Affinity>,
+    /// The account that signed each Gemini thought signature douane relayed.
+    pub(crate) signatures: std::sync::RwLock<crate::gemini_signatures::Signatures>,
     pub management_token: Option<String>,
     pub config_write: tokio::sync::Mutex<()>,
     /// Which quota readings go to the pool chart history.
@@ -147,6 +149,7 @@ impl AppState {
             socket_heartbeat_ms: std::sync::atomic::AtomicU64::new(25_000),
             scheduler: Mutex::new(Scheduler::default()),
             affinity: Mutex::new(crate::affinity::Affinity::default()),
+            signatures: std::sync::RwLock::new(Default::default()),
             management_token,
             config_write: tokio::sync::Mutex::new(()),
             quota_sampler: Default::default(),
@@ -1268,6 +1271,59 @@ mod tests {
             .disabled_models
             .insert("antigravity/synthetic".into());
         assert_eq!(pick().await.err().unwrap(), "model is disabled");
+    }
+
+    #[tokio::test]
+    async fn a_gemini_owner_leads_while_it_serves_and_yields_when_it_rests() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("auth");
+        config.server.database = directory.path().join("requests.sqlite");
+        let state = AppState::new(config, None).unwrap();
+        let mut ids = Vec::new();
+        for token in ["synthetic-first", "synthetic-second"] {
+            let account = state
+                .accounts
+                .import(
+                    json!({"type":"antigravity","access_token":token,"models":["synthetic"]}),
+                    None,
+                )
+                .await
+                .unwrap();
+            ids.push(account.id);
+        }
+        let pick = |owner: String| {
+            let state = &state;
+            async move {
+                state
+                    .candidates_with_owner(
+                        "antigravity/synthetic",
+                        None,
+                        None,
+                        None,
+                        Some(&owner),
+                        true,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .1
+                    .into_iter()
+                    .map(|a| a.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        for owner in &ids {
+            let order = pick(owner.clone()).await;
+            assert_eq!(&order[0], owner);
+            assert_eq!(order.len(), 2, "the owner is not the only candidate");
+        }
+        state
+            .accounts
+            .cooldown(&ids[0], 600, "synthetic cooldown")
+            .await
+            .unwrap();
+        assert_eq!(pick(ids[0].clone()).await, vec![ids[1].clone()]);
     }
 
     #[tokio::test]
