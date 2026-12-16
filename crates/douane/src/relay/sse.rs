@@ -240,11 +240,14 @@ pub(super) async fn observe_frame(
     };
     call.observe(frame);
     if account.provider == SubscriptionProvider::Antigravity {
-        state
-            .signatures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record(&account.id, body);
+        let prints = crate::gemini_signatures::Signatures::prints(body);
+        if !prints.is_empty() {
+            state
+                .signatures
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(&account.id, prints);
+        }
     }
     if let Some(failure) = classify_event(
         account.provider,

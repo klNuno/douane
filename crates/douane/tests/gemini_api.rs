@@ -500,13 +500,44 @@ async fn a_signed_conversation_moves_when_its_account_stops_and_stays_there() {
     body["sessionId"] = json!("synthetic-session-b");
     // Each turn sends the history so far, as the client keeps it.
     let mut history = body["contents"].clone();
-    let turn = async |fixture: &Fixture, body: &mut Value, history: &mut Value| {
+    let turn = async |fixture: &Fixture, body: &mut Value, history: &mut Value, stream: bool| {
         body["contents"] = history.clone();
-        let answer = generate_on(fixture, "synthetic-pro", body).await;
-        assert_eq!(answer.status(), 200);
-        let answer: Value = answer.json().await.unwrap();
+        let content = if stream {
+            let answer = fixture
+                .client
+                .post(format!(
+                    "{}/v1beta/models/synthetic-pro:streamGenerateContent?alt=sse",
+                    fixture.url
+                ))
+                .bearer_auth(&fixture.key)
+                .json(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), 200);
+            // The client rebuilds the turn from the streamed parts.
+            let text = answer.text().await.unwrap();
+            let parts: Vec<Value> = text
+                .split("\r\n\r\n")
+                .filter_map(|frame| frame.strip_prefix("data: "))
+                .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                .flat_map(|event| {
+                    event["candidates"][0]["content"]["parts"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter(|part| part != &json!({"text":""}))
+                .collect();
+            json!({"role":"model","parts":parts})
+        } else {
+            let answer = generate_on(fixture, "synthetic-pro", body).await;
+            assert_eq!(answer.status(), 200);
+            let answer: Value = answer.json().await.unwrap();
+            answer["candidates"][0]["content"].clone()
+        };
         let history = history.as_array_mut().unwrap();
-        history.push(answer["candidates"][0]["content"].clone());
+        history.push(content);
         history.push(json!({"role":"user","parts":[
             {"functionResponse":{"name":"synthetic_tool","response":{"ok":true}}}]}));
         let sent =
@@ -521,16 +552,17 @@ async fn a_signed_conversation_moves_when_its_account_stops_and_stays_there() {
         json!(signature_of(&headers))
     };
 
-    let (_, signer) = turn(&fixture, &mut body, &mut history).await;
+    let (_, signer) = turn(&fixture, &mut body, &mut history, false).await;
     // Its own signature reaches the account that made it untouched.
-    let (sent, again) = turn(&fixture, &mut body, &mut history).await;
+    let (sent, again) = turn(&fixture, &mut body, &mut history, false).await;
     assert_eq!(again, signer);
     assert_eq!(signature(&sent, 1), signed_by(&signer));
 
     // Its account is limited: the conversation moves instead of waiting,
     // and the other account gets the bypass, never the first signature.
+    // This turn streams: what the new account signs is noted from its events.
     *fixture.mock.limited.lock().unwrap() = Some(signer.clone());
-    let (sent, moved) = turn(&fixture, &mut body, &mut history).await;
+    let (sent, moved) = turn(&fixture, &mut body, &mut history, true).await;
     assert_ne!(moved, signer);
     let tried = fixture.mock.tokens.lock().unwrap().clone();
     assert_eq!(tried[tried.len() - 2], signer, "{tried:?}");
@@ -545,7 +577,7 @@ async fn a_signed_conversation_moves_when_its_account_stops_and_stays_there() {
     // keeps what the new account signed.
     *fixture.mock.limited.lock().unwrap() = None;
     let before = fixture.mock.tokens.lock().unwrap().len();
-    let (sent, stayed) = turn(&fixture, &mut body, &mut history).await;
+    let (sent, stayed) = turn(&fixture, &mut body, &mut history, false).await;
     assert_eq!(stayed, moved);
     assert_eq!(fixture.mock.tokens.lock().unwrap().len(), before + 1);
     assert_eq!(signature(&sent, 3), "skip_thought_signature_validator");

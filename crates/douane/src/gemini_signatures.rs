@@ -15,8 +15,10 @@ use std::collections::{HashMap, VecDeque};
 /// Google's documented bypass for a function call whose signature is absent.
 pub const BYPASS: &str = "skip_thought_signature_validator";
 const BYPASSES: [&str; 2] = [BYPASS, "context_engineering_is_the_way_to_go"];
+/// The protobuf JSON mapping accepts both spellings of the field.
+const KEYS: [&str; 2] = ["thoughtSignature", "thought_signature"];
 
-type Fingerprint = [u8; 16];
+pub type Fingerprint = [u8; 16];
 
 fn fingerprint(signature: &str) -> Fingerprint {
     let digest = Sha256::digest(signature.as_bytes());
@@ -46,15 +48,21 @@ impl Signatures {
         }
     }
 
-    /// Notes `account` as the signer of every signature in an answer.
-    pub fn record(&mut self, account: &str, answer: &Value) {
+    /// Fingerprints of the signatures an answer carries, computed before
+    /// the book is locked.
+    pub fn prints(answer: &Value) -> Vec<Fingerprint> {
         let mut found = Vec::new();
         collect(answer, &mut found);
-        for signature in found {
-            if BYPASSES.contains(&signature) {
-                continue;
-            }
-            let print = fingerprint(signature);
+        found
+            .into_iter()
+            .filter(|signature| !BYPASSES.contains(signature))
+            .map(fingerprint)
+            .collect()
+    }
+
+    /// Notes `account` as the signer of these signatures.
+    pub fn record(&mut self, account: &str, prints: Vec<Fingerprint>) {
+        for print in prints {
             if self.signers.insert(print, account.to_owned()).is_none() {
                 self.order.push_back(print);
             }
@@ -78,32 +86,42 @@ impl Signatures {
             let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
                 continue;
             };
-            let mut first_call = true;
-            for part in parts.iter_mut() {
-                let call = part.get("functionCall").is_some();
-                let signature = part.get("thoughtSignature").and_then(Value::as_str);
-                let foreign = signature.is_some_and(|s| {
-                    !BYPASSES.contains(&s)
-                        && self
-                            .signers
-                            .get(&fingerprint(s))
-                            .is_none_or(|by| by != account)
-                });
-                if foreign {
-                    part.as_object_mut().map(|p| p.remove("thoughtSignature"));
-                    removed += 1;
-                    // Gemini checks the first call of each step: it now
-                    // carries no signature this account can read.
-                    if model && call && first_call {
-                        part["thoughtSignature"] = Value::from(BYPASS);
+            let mut stripped = vec![false; parts.len()];
+            for (part, stripped) in parts.iter_mut().zip(stripped.iter_mut()) {
+                let Some(part) = part.as_object_mut() else {
+                    continue;
+                };
+                for key in KEYS {
+                    let foreign = part.get(key).and_then(Value::as_str).is_some_and(|s| {
+                        !BYPASSES.contains(&s)
+                            && self
+                                .signers
+                                .get(&fingerprint(s))
+                                .is_none_or(|by| by != account)
+                    });
+                    if foreign {
+                        part.remove(key);
+                        removed += 1;
+                        *stripped = true;
                     }
                 }
-                if call {
-                    first_call = false;
-                }
             }
-            // A part that only carried a signature now carries nothing.
-            parts.retain(|part| !emptied(part));
+            // Gemini checks the first call of each step: once its turn lost a
+            // signature, that call carries none this account can read.
+            if model
+                && stripped.contains(&true)
+                && let Some(call) = parts.iter_mut().find(|p| p.get("functionCall").is_some())
+                && KEYS.iter().all(|key| call.get(key).is_none())
+            {
+                call["thoughtSignature"] = Value::from(BYPASS);
+            }
+            // A part that only carried a signature now carries nothing; any
+            // other part stays as the client sent it.
+            let mut index = 0;
+            parts.retain(|part| {
+                index += 1;
+                !(stripped[index - 1] && emptied(part))
+            });
         }
         if removed > 0 {
             merge_emptied_turns(contents);
@@ -138,10 +156,11 @@ fn merge_emptied_turns(contents: &mut Vec<Value>) {
     *contents = kept;
 }
 
+/// What is left once a signature went: nothing, or an empty thought.
 fn emptied(part: &Value) -> bool {
     part.as_object().is_some_and(|p| {
-        p.get("text").is_some_and(|t| t == "")
-            && p.keys().all(|key| key == "text" || key == "thought")
+        p.iter()
+            .all(|(key, value)| key == "thought" || key == "text" && value == "")
     })
 }
 
@@ -181,8 +200,8 @@ mod tests {
     #[test]
     fn the_signing_account_gets_its_history_untouched() {
         let mut book = Signatures::default();
-        book.record("a", &json!({"response":{"candidates":[{"content":{"parts":[{"text":"x","thoughtSignature":"SIG_A"}]}}]}}));
-        book.record("a", &json!({"candidates":[{"content":{"parts":[{"text":"y","thoughtSignature":"SIG_A2"}]}}]}));
+        book.record("a", Signatures::prints(&json!({"response":{"candidates":[{"content":{"parts":[{"text":"x","thoughtSignature":"SIG_A"}]}}]}})));
+        book.record("a", Signatures::prints(&json!({"candidates":[{"content":{"parts":[{"text":"y","thoughtSignature":"SIG_A2"}]}}]})));
         let mut request = history("SIG_A", "SIG_A2");
         let sent = request.clone();
         assert_eq!(book.scrub("a", &mut request), 0);
@@ -194,11 +213,15 @@ mod tests {
         let mut book = Signatures::default();
         book.record(
             "a",
-            &json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"SIG_A"}]}}]}),
+            Signatures::prints(
+                &json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"SIG_A"}]}}]}),
+            ),
         );
         book.record(
             "b",
-            &json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"SIG_B"}]}}]}),
+            Signatures::prints(
+                &json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"SIG_B"}]}}]}),
+            ),
         );
         let mut request = history("SIG_A", "SIG_B");
         assert_eq!(book.scrub("b", &mut request), 2);
@@ -249,10 +272,63 @@ mod tests {
     }
 
     #[test]
+    fn a_part_left_with_nothing_goes_and_untouched_parts_stay() {
+        let book = Signatures::default();
+        let mut request = json!({"contents":[
+            {"role":"user","parts":[{"text":""},{"text":"hi"}]},
+            {"role":"model","parts":[
+                {"thoughtSignature":"OLD"},
+                {"thought":true,"thought_signature":"OLD"},
+                {"text":""},
+                {"text":"answer"}
+            ]}
+        ]});
+        assert_eq!(book.scrub("x", &mut request), 2);
+        // The client's own empty text parts are not douane's to drop.
+        assert_eq!(
+            request["contents"],
+            json!([
+                {"role":"user","parts":[{"text":""},{"text":"hi"}]},
+                {"role":"model","parts":[{"text":""},{"text":"answer"}]}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_turn_that_lost_its_signature_elsewhere_still_bypasses_its_first_call() {
+        let book = Signatures::default();
+        let mut request = json!({"contents":[{"role":"model","parts":[
+            {"text":"plan","thought":true,"thoughtSignature":"OLD"},
+            {"functionCall":{"name":"a"}},
+            {"functionCall":{"name":"b"}}
+        ]}]});
+        assert_eq!(book.scrub("x", &mut request), 1);
+        let parts = &request["contents"][0]["parts"];
+        assert!(parts[0].get("thoughtSignature").is_none());
+        assert_eq!(parts[1]["thoughtSignature"], BYPASS);
+        assert!(parts[2].get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn model_turns_split_by_an_emptied_turn_join() {
+        let book = Signatures::default();
+        let mut request = json!({"contents":[
+            {"role":"model","parts":[{"text":"one"}]},
+            {"role":"user","parts":[{"thoughtSignature":"OLD"}]},
+            {"role":"model","parts":[{"text":"two"}]}
+        ]});
+        assert_eq!(book.scrub("x", &mut request), 1);
+        assert_eq!(
+            request["contents"],
+            json!([{"role":"model","parts":[{"text":"one"},{"text":"two"}]}])
+        );
+    }
+
+    #[test]
     fn the_book_forgets_its_oldest_signatures_past_its_limit() {
         let mut book = Signatures::with_limit(2);
         for sig in ["S1", "S2", "S3"] {
-            book.record("a", &json!({"thoughtSignature":sig}));
+            book.record("a", Signatures::prints(&json!({"thoughtSignature":sig})));
         }
         let mut first =
             json!({"contents":[{"role":"model","parts":[{"text":"t","thoughtSignature":"S1"}]}]});

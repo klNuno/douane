@@ -129,9 +129,11 @@ pub(super) async fn gemini_model(
 pub(super) fn gemini_owner(state: &AppState, headers: &HeaderMap, body: &Value) -> Option<String> {
     let signed = body["contents"].as_array().is_some_and(|turns| {
         turns.iter().any(|turn| {
-            turn["parts"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|p| p.get("thoughtSignature").is_some()))
+            turn["parts"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p.get("thoughtSignature").is_some() || p.get("thought_signature").is_some()
+                })
+            })
         })
     });
     if !signed {
@@ -765,7 +767,7 @@ impl RelayRequest {
             if account.provider == SubscriptionProvider::Antigravity {
                 let removed = state
                     .signatures
-                    .lock()
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .scrub(&account.id, &mut translated);
                 if removed > 0 {
