@@ -55,6 +55,22 @@ impl AppState {
                 crate::models_dev::enrich(model, row, entry);
             }
         }
+        // An endpoint the catalog does not list (OpenDesign) may say only
+        // that a model reasons, and refuse every probe without naming a
+        // level: the levels most catalog providers give that exact id stand in.
+        if let Some(index) = catalog.as_deref() {
+            for model in &mut available {
+                if model.thinking.is_none()
+                    && entry(&model.id).is_none()
+                    && rows
+                        .get(model.id.as_str())
+                        .is_some_and(|row| crate::openai_reasoning::reasons(row))
+                    && let Some(levels) = index.shared_efforts(&model.id)
+                {
+                    model.thinking = Some(json!({ "levels": levels }));
+                }
+            }
+        }
         crate::openrouter::shape_rows(account, base, &mut available);
         Discovery::Live(available)
     }

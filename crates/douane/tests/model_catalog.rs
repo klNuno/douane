@@ -486,3 +486,54 @@ async fn opencode_go_efforts_reach_the_upstream_from_every_client_kind() {
         ]
     );
 }
+
+#[tokio::test]
+async fn an_unlisted_reseller_takes_the_efforts_most_providers_give_its_model() {
+    // OpenDesign says only `supports_reasoning` and refuses every probe with
+    // a message that names no level.
+    let (server, upstream) = upstream(vec![
+        json!({"id":"deepseek-v4.1-flash-1214","supports_reasoning":true}),
+        json!({"id":"split-model","supports_reasoning":true}),
+        json!({"id":"silent-model"}),
+    ])
+    .await;
+    let model = |efforts: &[&str]| json!({"reasoning":true,"reasoning_options":effort(efforts)});
+    let gateway = Gateway::new(
+        json!({"type":"openai_compatible","route":"opendesign","base_url":format!("{}/v1", server.url),
+            "api_key":"fixture-key","dialect":"chat"}),
+        Some(json!({
+            "a": {"api":"https://a.invalid/v1","models":{
+                "deepseek-v4.1-flash-1214": model(&["low","high","max"]),
+                "split-model": model(&["low","high"]),
+                "silent-model": model(&["low","high"])}},
+            "b": {"api":"https://b.invalid/v1","models":{
+                "deepseek-v4.1-flash-1214": model(&["low","high","max"]),
+                "split-model": model(&["none","high"])}},
+            "c": {"api":"https://c.invalid/v1","models":{
+                "deepseek-v4.1-flash-1214": model(&["none","low","high","max"])}}
+        })),
+    )
+    .await;
+    let row = gateway.row("opendesign/deepseek-v4.1-flash-1214").await;
+    assert_eq!(row["thinking"]["levels"], json!(["low", "high", "max"]));
+    // No list held by more than half of the providers: no levels.
+    assert!(gateway.row("opendesign/split-model").await["thinking"].is_null());
+    // A row that does not say its model reasons keeps what it lists.
+    assert!(gateway.row("opendesign/silent-model").await["thinking"].is_null());
+
+    let hi = json!([{"role":"user","content":"hi"}]);
+    for wanted in ["max", "medium"] {
+        let (status, body) = gateway
+            .post(
+                "/v1/messages",
+                json!({"model":"opendesign/deepseek-v4.1-flash-1214","max_tokens":16,
+                    "messages":hi,"output_config":{"effort":wanted}}),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(
+        efforts(&upstream, "deepseek-v4.1-flash-1214"),
+        [json!("max"), json!("high")]
+    );
+}

@@ -7,7 +7,10 @@
 //! credential. The last good copy stays on disk next to the database, and a
 //! model listing never waits for a fetch. A model matches only by its exact
 //! upstream id on the provider its account's base URL names; a model the
-//! catalog does not know keeps what its listing says.
+//! catalog does not know keeps what its listing says. The one exception is a
+//! listing row that says its model reasons without naming levels on an
+//! endpoint the catalog does not list (OpenDesign): it takes the effort list
+//! most catalog providers give that exact upstream id.
 
 use crate::{
     state::Model,
@@ -62,6 +65,9 @@ pub(crate) struct Index {
     /// Normalized base URL to provider id. `None` when several providers
     /// share it, so neither is picked.
     apis: HashMap<String, Option<String>>,
+    /// Upstream id to the effort list more than half of the providers that
+    /// list efforts for it agree on.
+    shared_efforts: HashMap<String, Vec<String>>,
 }
 
 impl Index {
@@ -87,6 +93,23 @@ impl Index {
                     .collect(),
             );
         }
+        let mut lists: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+        for models in index.providers.values() {
+            for (model, entry) in models {
+                if let Some(efforts) = entry.efforts.as_ref().filter(|e| !e.is_empty()) {
+                    lists.entry(model.as_str()).or_default().push(efforts);
+                }
+            }
+        }
+        let shared: HashMap<String, Vec<String>> = lists
+            .into_iter()
+            .filter_map(|(model, lists)| {
+                let agreeing = |list: &Vec<String>| lists.iter().filter(|l| **l == list).count();
+                let common = *lists.iter().max_by_key(|list| agreeing(list))?;
+                (agreeing(common) * 2 > lists.len()).then(|| (model.to_owned(), common.clone()))
+            })
+            .collect();
+        index.shared_efforts = shared;
         (!index.providers.is_empty()).then_some(index)
     }
 
@@ -115,6 +138,12 @@ impl Index {
     /// The entry for `account`'s model `upstream_id`, matched exactly.
     pub(crate) fn entry(&self, account: &AccountCredential, upstream_id: &str) -> Option<&Entry> {
         self.provider(account)?.get(upstream_id)
+    }
+
+    /// The effort list most catalog providers give `upstream_id`, for an
+    /// endpoint the catalog does not list.
+    pub(crate) fn shared_efforts(&self, upstream_id: &str) -> Option<&[String]> {
+        self.shared_efforts.get(upstream_id).map(Vec::as_slice)
     }
 }
 
