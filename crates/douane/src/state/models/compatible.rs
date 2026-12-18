@@ -140,9 +140,14 @@ impl AppState {
                     .map(|model| {
                         let (url, headers) = (url.clone(), headers.clone());
                         async move {
-                            let answer =
-                                crate::openai_reasoning::probe(&self.client, &url, headers, &model)
-                                    .await;
+                            let answer = crate::openai_reasoning::probe(
+                                &self.client,
+                                &url,
+                                headers,
+                                &account.metadata,
+                                &model,
+                            )
+                            .await;
                             (model, answer)
                         }
                     })

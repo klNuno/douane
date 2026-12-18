@@ -91,20 +91,25 @@ pub(crate) enum Probe {
 
 /// Asks the endpoint which efforts `model` takes. The body has no messages,
 /// so an upstream accepting the effort still refuses the request before any
-/// inference, and `max_tokens: 1` bounds one that would not.
+/// inference, and `max_tokens: 1` bounds one that would not. It carries the
+/// account's `metadata` like a relayed request: a Mistral key billed to the
+/// Vibe allowance answers 402 to a body without `call_type` once the API
+/// budget is spent.
 pub(crate) async fn probe(
     client: &reqwest::Client,
     url: &str,
     headers: reqwest::header::HeaderMap,
+    metadata: &std::collections::BTreeMap<String, String>,
     model: &str,
 ) -> Probe {
     for effort in PROBES {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": model,
             "max_tokens": 1,
             "messages": [],
             "reasoning_effort": effort,
         });
+        crate::endpoint_metadata::merge(&mut body, metadata);
         let response = match client
             .post(url)
             .headers(headers.clone())
@@ -384,7 +389,14 @@ content-length: 1000
         });
         let client = reqwest::Client::new();
         assert_eq!(
-            probe(&client, &url, reqwest::header::HeaderMap::new(), "m").await,
+            probe(
+                &client,
+                &url,
+                reqwest::header::HeaderMap::new(),
+                &Default::default(),
+                "m"
+            )
+            .await,
             Probe::Retry
         );
     }
@@ -417,6 +429,7 @@ content-length: 1000
                 &reqwest::Client::new(),
                 &url,
                 reqwest::header::HeaderMap::new(),
+                &Default::default(),
                 "m",
             )
             .await;
@@ -430,6 +443,46 @@ content-length: 1000
         for status in [200, 400, 422] {
             assert_eq!(answering(status).await, Probe::Silent, "{status}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_probe_carries_the_account_metadata() {
+        use axum::{Json, http::StatusCode, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        // Mistral with its API budget spent: only a body billed to the Vibe
+        // allowance reaches the effort check.
+        let task = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    if body["metadata"]["call_type"] == "main_call" {
+                        (StatusCode::BAD_REQUEST, Json(json!({"object":"error",
+                            "message":"reasoning_effort minimal is not supported for this model, supported values: [<ReasoningEffort.low: 'low'>, <ReasoningEffort.high: 'high'>, <ReasoningEffort.max: 'max'>]"})))
+                    } else {
+                        (StatusCode::PAYMENT_REQUIRED, Json(json!({"object":"error",
+                            "message":"Your plan's monthly included API usage is used up.",
+                            "type":"billing_api_budget_exhausted"})))
+                    }
+                }),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        let metadata = [("call_type".to_owned(), "main_call".to_owned())].into();
+        let client = reqwest::Client::new();
+        let headers = reqwest::header::HeaderMap::new;
+        assert_eq!(
+            probe(&client, &url, headers(), &metadata, "m").await,
+            Probe::Levels(vec!["low".into(), "high".into(), "max".into()])
+        );
+        assert_eq!(
+            probe(&client, &url, headers(), &Default::default(), "m").await,
+            Probe::Retry
+        );
+        task.abort();
     }
 
     #[test]
