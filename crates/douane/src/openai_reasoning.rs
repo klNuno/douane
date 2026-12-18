@@ -25,12 +25,21 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Probes in flight at once for one account.
 pub(crate) const PROBE_CONCURRENCY: usize = 4;
 
+/// Whether a `/models` row says the model reasons: Mistral's
+/// `capabilities.reasoning` or OpenDesign's `supports_reasoning`.
+pub(crate) fn reasons(row: &Value) -> bool {
+    [
+        row.pointer("/capabilities/reasoning"),
+        row.get("supports_reasoning"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|flag| flag.as_bool() == Some(true))
+}
+
 /// Whether a `/models` row says the model reasons but not how.
 pub(crate) fn needs_probe(row: &Value) -> bool {
-    row.pointer("/capabilities/reasoning")
-        .and_then(Value::as_bool)
-        == Some(true)
-        && row.get("thinking").is_none_or(Value::is_null)
+    reasons(row) && row.get("thinking").is_none_or(Value::is_null)
 }
 
 /// The levels a refusal names, in effort order. `None` when the message
@@ -475,5 +484,7 @@ content-length: 1000
         assert!(!needs_probe(
             &json!({"id":"a","capabilities":{"reasoning":true},"thinking":{"levels":["low"]}})
         ));
+        assert!(needs_probe(&json!({"id":"a","supports_reasoning":true})));
+        assert!(!needs_probe(&json!({"id":"a","supports_reasoning":false})));
     }
 }
