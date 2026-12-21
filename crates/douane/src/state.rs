@@ -1045,6 +1045,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_5_6_models_go_to_a_claude_account() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("auth");
+        config.server.database = directory.path().join("requests.sqlite");
+        let state = AppState::new(config, None).unwrap();
+        let claude = state
+            .accounts
+            .import(json!({"type":"claude","access_token":"fixture"}), None)
+            .await
+            .unwrap();
+        state.refresh_models().await;
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            for model in [id.to_owned(), format!("claude/{id}")] {
+                let (upstream, accounts) = state.candidates(&model, None, None).await.unwrap();
+                assert_eq!(upstream, id);
+                assert_eq!(accounts[0].id, claude.id);
+            }
+            // Thinking is always on and fast mode is not offered.
+            let entry = catalog().iter().find(|m| m.id == id).unwrap();
+            let thinking = entry.thinking.as_ref().unwrap();
+            assert_eq!(thinking["zero_allowed"], false);
+            assert_eq!(thinking["default"], "medium");
+            assert!(entry.capabilities.as_ref().unwrap().speed.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn an_account_at_its_reserve_leaves_rotation_and_releases_its_pin() {
         let directory = tempfile::TempDir::new().unwrap();
         let mut config = Config::default();

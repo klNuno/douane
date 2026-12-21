@@ -269,6 +269,28 @@
     }
   },
   {
+    "id": "claude-opus-5-6",
+    "name": "Claude Opus 5.6",
+    "provider": "claude",
+    "context_length": 1000000,
+    "max_output_tokens": 128000,
+    "capabilities": {
+      "adaptive_thinking": true
+    },
+    "thinking": {
+      "default": "medium",
+      "zero_allowed": false,
+      "dynamic_allowed": true,
+      "levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    }
+  },
+  {
     "id": "claude-sonnet-5-5",
     "name": "Claude Sonnet 5.5",
     "provider": "claude",
@@ -278,6 +300,28 @@
       "zero_allowed": true,
       "dynamic_allowed": true,
       "disable_type": "between_tools",
+      "levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    }
+  },
+  {
+    "id": "claude-sonnet-5-6",
+    "name": "Claude Sonnet 5.6",
+    "provider": "claude",
+    "context_length": 1000000,
+    "max_output_tokens": 128000,
+    "capabilities": {
+      "adaptive_thinking": true
+    },
+    "thinking": {
+      "default": "medium",
+      "zero_allowed": false,
+      "dynamic_allowed": true,
       "levels": [
         "low",
         "medium",
