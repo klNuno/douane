@@ -574,7 +574,7 @@ async fn claude_headers_confirm_a_reset_after_partial_read_failure_and_restart()
         .record_refusal(&account.id, refusal.clone())
         .await
         .unwrap();
-    headers.insert("retry-after", "3600".parse().unwrap());
+    headers.insert("retry-after", "7200".parse().unwrap());
     let independent = classify(&headers);
     store
         .record_refusal(&account.id, independent.clone())
@@ -635,6 +635,102 @@ async fn claude_headers_confirm_a_reset_after_partial_read_failure_and_restart()
         store.get(&account.id).await.unwrap().quota.refusals.len(),
         1
     );
+}
+
+/// Claude's `retry-after` counts whole seconds from when Anthropic answered,
+/// so it can end just before or after the window it stands for.
+#[tokio::test]
+async fn claude_reset_releases_a_retry_after_that_ends_beside_the_window() {
+    use crate::subscriptions::cooldown::{Transport, classify_http};
+    use time::{Duration, OffsetDateTime};
+
+    let received = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - Duration::minutes(5);
+    let reset = received + Duration::days(3);
+    for (seconds_off, released) in [
+        (-1, true),
+        (0, true),
+        (2, true),
+        (-3600, false),
+        (3600, false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+        let account = store
+            .import(json!({"type":"claude","access_token":"fixture"}), None)
+            .await
+            .unwrap();
+        let credential = store.get(&account.id).await.unwrap();
+        let service = QuotaService::new(reqwest::Client::new(), store.clone());
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in [
+            ("anthropic-ratelimit-unified-status", "rejected".into()),
+            ("anthropic-ratelimit-unified-7d-status", "rejected".into()),
+            ("anthropic-ratelimit-unified-7d-utilization", "1".into()),
+            (
+                "anthropic-ratelimit-unified-7d-reset",
+                reset.unix_timestamp().to_string(),
+            ),
+            (
+                "anthropic-ratelimit-unified-reset",
+                reset.unix_timestamp().to_string(),
+            ),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "seven_day".into(),
+            ),
+            (
+                "retry-after",
+                ((reset - received).whole_seconds() + seconds_off).to_string(),
+            ),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        service
+            .observe_response_headers_at(&credential, &headers, received, false)
+            .await;
+        let refusal = classify_http(
+            credential.provider,
+            "claude-opus-5-6",
+            429,
+            &headers,
+            None,
+            None,
+            received,
+            Transport::Http,
+        )
+        .unwrap();
+        assert_eq!(refusal.window.as_deref(), Some("seven-day"));
+        store.record_refusal(&account.id, refusal).await.unwrap();
+
+        // A banked reset empties the week and keeps its deadline.
+        let started = store.get(&account.id).await.unwrap();
+        let observed = OffsetDateTime::now_utc();
+        service
+            .publish_observation(
+                &started,
+                Observation {
+                    windows: parse_claude(
+                        &json!({"seven_day":{"utilization":0,"resets_at":timestamp(reset)}}),
+                        observed,
+                    ),
+                    received: observed,
+                    plan: None,
+                    subscription: None,
+                    credits: vec![],
+                    organization_id: None,
+                },
+                observed,
+                true,
+            )
+            .await
+            .unwrap();
+        let after = store.get(&account.id).await.unwrap();
+        assert_eq!(
+            after.summary().status,
+            if released { "ready" } else { "cooldown" },
+            "retry-after {seconds_off} s from the window's reset"
+        );
+    }
 }
 
 #[tokio::test]

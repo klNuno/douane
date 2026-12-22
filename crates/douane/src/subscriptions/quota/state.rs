@@ -596,8 +596,10 @@ fn reset_matches(
     let Some(reset) = zero.window.reset_at.as_deref().and_then(parse_timestamp) else {
         return false;
     };
+    // `retry-after` counts whole seconds from the provider's clock, so the same
+    // reset lands a second or more beside the window's own deadline.
     if let Some(explicit) = &refusal.retry_after_at
-        && parse_timestamp(explicit) != Some(reset)
+        && !parse_timestamp(explicit).is_some_and(|at| (at - reset).abs() < Duration::minutes(1))
     {
         return false;
     }
