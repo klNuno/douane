@@ -637,6 +637,89 @@ async fn claude_headers_confirm_a_reset_after_partial_read_failure_and_restart()
     );
 }
 
+/// Claude floors `retry-after`, so the deadline it gives can land one second
+/// before the reset of the window it refuses. The reset still ends the refusal.
+#[tokio::test]
+async fn claude_reset_releases_a_retry_after_rounded_by_a_second() {
+    use crate::subscriptions::cooldown::{Transport, classify_http};
+    use time::{Duration, OffsetDateTime};
+
+    let second = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - Duration::minutes(1);
+    let received = second + Duration::milliseconds(331);
+    let reset = second + Duration::days(3);
+    let weekly = Duration::days(3).whole_seconds();
+    for (offset, released) in [(-2, false), (-1, true), (0, true), (1, true), (2, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+        let account = store
+            .import(json!({"type":"claude","access_token":"fixture"}), None)
+            .await
+            .unwrap();
+        let service = QuotaService::new(reqwest::Client::new(), store.clone());
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in [
+            ("anthropic-ratelimit-unified-status", "rejected".to_owned()),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "seven_day".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-unified-reset",
+                reset.unix_timestamp().to_string(),
+            ),
+            ("retry-after", (weekly + offset).to_string()),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let refusal = classify_http(
+            SubscriptionProvider::Claude,
+            "claude-opus-5-6",
+            429,
+            &headers,
+            None,
+            None,
+            received,
+            Transport::Http,
+        )
+        .unwrap();
+        assert_eq!(refusal.window.as_deref(), Some("seven-day"));
+        assert_eq!(
+            refusal.retry_after_at,
+            Some(timestamp(reset + Duration::seconds(offset)))
+        );
+        store.record_refusal(&account.id, refusal).await.unwrap();
+        let read = |utilization, at| QuotaSnapshot {
+            account_id: account.id.clone(),
+            provider: SubscriptionProvider::Claude,
+            windows: parse_claude(
+                &json!({"seven_day":{"utilization":utilization,"resets_at":timestamp(reset)}}),
+                at,
+            ),
+            updated_at: timestamp(at),
+            error: None,
+            subscription: None,
+            credits: Vec::new(),
+            verification_required: false,
+            verification_available: false,
+        };
+        for (utilization, at) in [
+            (100, received + Duration::seconds(10)),
+            (0, received + Duration::seconds(20)),
+        ] {
+            let started = store.get(&account.id).await.unwrap();
+            assert_eq!(started.quota.refusals.len(), 1, "{offset}");
+            service
+                .apply_observation(&account.id, &read(utilization, at), None, &started)
+                .await
+                .unwrap();
+        }
+        let after = store.get(&account.id).await.unwrap();
+        assert_eq!(after.quota.refusals.is_empty(), released, "{offset}");
+        let status = if released { "ready" } else { "cooldown" };
+        assert_eq!(after.summary().status, status, "{offset}");
+    }
+}
+
 #[tokio::test]
 async fn a_fable_overage_refusal_is_released_by_its_canonical_budget() {
     use crate::subscriptions::cooldown::{Transport, classify_http};

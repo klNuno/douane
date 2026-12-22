@@ -596,8 +596,11 @@ fn reset_matches(
     let Some(reset) = zero.window.reset_at.as_deref().and_then(parse_timestamp) else {
         return false;
     };
+    // `retry-after` counts whole seconds from a clock read here, so it can
+    // land one second off the reset it stands for.
     if let Some(explicit) = &refusal.retry_after_at
-        && parse_timestamp(explicit) != Some(reset)
+        && parse_timestamp(explicit)
+            .is_none_or(|at| at.unix_timestamp().abs_diff(reset.unix_timestamp()) > 1)
     {
         return false;
     }
