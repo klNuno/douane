@@ -515,3 +515,27 @@ async fn image_models_are_not_offered_as_agent_models() {
         .collect();
     assert_eq!(names, ["models/gemini-3-flash"]);
 }
+
+#[tokio::test]
+async fn a_disabled_image_model_is_refused_and_not_replaced() {
+    let asked = "gemini-3.1-flash-lite-image";
+    let listed = ["gemini-2.5-flash-image", asked];
+    let plan = || Plan::drawing(&listed, &listed, &listed);
+    for disabled in [asked.to_owned(), format!("antigravity/{asked}")] {
+        let pool = Pool::new(plan(), plan()).await;
+        pool.state
+            .config
+            .write()
+            .await
+            .disabled_models
+            .insert(disabled);
+        let (status, body) = draw(&pool, None, json!(["image"])).await;
+        assert_ne!(status, 200, "{body}");
+        assert!(
+            pool.first.1.asked().is_empty(),
+            "{:?}",
+            pool.first.1.asked()
+        );
+        assert!(pool.second.1.asked().is_empty());
+    }
+}

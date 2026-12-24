@@ -236,9 +236,11 @@ mod tests {
                 "gemini-agent": {"displayName": "Gemini Agent"},
                 "gemini-draw-a": {"displayName": "Draw"},
                 "gemini-draw-b": {"displayName": "Draw"},
-                "gemini-draw-c": {"maxTokens": 65536}
+                "gemini-draw-c": {"maxTokens": 65536},
+                "gemini-draw-d": {"displayName": "Later"},
+                "gemini-later": {"displayName": "Later"}
             },
-            "imageGenerationModelIds": ["gemini-draw-b", "gemini-draw-c"]
+            "imageGenerationModelIds": ["gemini-draw-b", "gemini-draw-c", "gemini-draw-d"]
         });
         let models = super::antigravity_catalog(&value);
         let mut rows: Vec<_> = models
@@ -253,6 +255,8 @@ mod tests {
                 ("gemini-draw-a", "Draw", false),
                 ("gemini-draw-b", "Draw", true),
                 ("gemini-draw-c", "gemini-draw-c", true),
+                ("gemini-draw-d", "Later", true),
+                ("gemini-later", "Later", false),
             ]
         );
     }

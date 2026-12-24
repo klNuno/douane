@@ -98,7 +98,7 @@ pub(super) fn gemini_call(path: &str) -> Option<Result<(&str, bool), &'static st
 /// `gemini-3.1-pro-low`. The leveled variant wins over a listed family; an
 /// unlisted id is kept as sent, except by the agent's image tool: it always
 /// names a public Gemini API model, which gives way to the image generator the
-/// accounts list.
+/// accounts list. One disabled by hand is refused, never replaced.
 pub(super) async fn gemini_model(
     state: &AppState,
     client: &crate::clients::Client,
@@ -106,6 +106,12 @@ pub(super) async fn gemini_model(
     body: &Value,
 ) -> String {
     let models = state.antigravity_catalog_for(client).await;
+    let disabled = {
+        let config = state.config.read().await;
+        [model.to_owned(), format!("antigravity/{model}")]
+            .iter()
+            .any(|id| config.disabled_models.contains(id))
+    };
     let listed = |id: &str| models.iter().any(|m| m.upstream_id == id);
     let families: Vec<&str> = std::iter::once(model)
         .chain(model.strip_suffix("-preview"))
@@ -123,15 +129,16 @@ pub(super) async fn gemini_model(
         .chain(families.iter().map(|family| family.to_string()))
         .find(|id| listed(id))
         .or_else(|| {
-            let draws = body
-                .pointer("/generationConfig/responseModalities")
-                .and_then(Value::as_array)
-                .is_some_and(|modalities| {
-                    modalities
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|m| m.eq_ignore_ascii_case("image"))
-                });
+            let draws = !disabled
+                && body
+                    .pointer("/generationConfig/responseModalities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|modalities| {
+                        modalities
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|m| m.eq_ignore_ascii_case("image"))
+                    });
             let generator = models.iter().find(|m| draws && m.image_generation)?;
             Some(generator.upstream_id.clone())
         })

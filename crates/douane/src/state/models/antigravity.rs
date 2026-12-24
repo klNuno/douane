@@ -128,7 +128,7 @@ pub(in crate::state) fn antigravity_catalog(value: &Value) -> Vec<Model> {
         if hidden.contains(id)
             || entry["isInternal"].as_bool() == Some(true)
             || !seen_ids.insert(id)
-            || !seen_names.insert(name) && !image
+            || !image && !seen_names.insert(name)
         {
             continue;
         }
