@@ -83,12 +83,19 @@ impl AppState {
 
 /// Agent models from a `fetchAvailableModels` answer, in Antigravity's own
 /// order. Tab-completion and internal models are skipped, and an alias that
-/// repeats a display name already listed is dropped.
+/// repeats a display name already listed is dropped. The image generators are
+/// kept and marked: the agent's image tool uses them.
 pub(in crate::state) fn antigravity_catalog(value: &Value) -> Vec<Model> {
     let Some(available) = value["models"].as_object() else {
         return vec![];
     };
     let hidden: BTreeSet<&str> = value["tabModelIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let images: BTreeSet<&str> = value["imageGenerationModelIds"]
         .as_array()
         .into_iter()
         .flatten()
@@ -114,13 +121,14 @@ pub(in crate::state) fn antigravity_catalog(value: &Value) -> Vec<Model> {
         let Some(entry) = available.get(id) else {
             continue;
         };
-        let Some(name) = entry["displayName"].as_str() else {
+        let image = images.contains(id);
+        let Some(name) = entry["displayName"].as_str().or(image.then_some(id)) else {
             continue;
         };
         if hidden.contains(id)
             || entry["isInternal"].as_bool() == Some(true)
             || !seen_ids.insert(id)
-            || !seen_names.insert(name)
+            || !image && !seen_names.insert(name)
         {
             continue;
         }
@@ -148,6 +156,7 @@ pub(in crate::state) fn antigravity_catalog(value: &Value) -> Vec<Model> {
             enabled: true,
             upstream_id: String::new(),
             thinking,
+            image_generation: image,
             ..Model::default()
         });
     }
