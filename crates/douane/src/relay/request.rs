@@ -96,7 +96,9 @@ pub(super) fn gemini_call(path: &str) -> Option<Result<(&str, bool), &'static st
 /// apart (`gemini-3.8-flash` or `gemini-3.1-pro-preview` with `thinkingLevel:
 /// low`), where the catalog lists `gemini-3.8-flash-low` or
 /// `gemini-3.1-pro-low`. The leveled variant wins over a listed family; an
-/// unlisted id is kept as sent.
+/// unlisted id is kept as sent, except by the agent's image tool: it always
+/// names a public Gemini API model, which gives way to the image generator the
+/// accounts list.
 pub(super) async fn gemini_model(
     state: &AppState,
     client: &crate::clients::Client,
@@ -120,6 +122,19 @@ pub(super) async fn gemini_model(
     leveled
         .chain(families.iter().map(|family| family.to_string()))
         .find(|id| listed(id))
+        .or_else(|| {
+            let draws = body
+                .pointer("/generationConfig/responseModalities")
+                .and_then(Value::as_array)
+                .is_some_and(|modalities| {
+                    modalities
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|m| m.eq_ignore_ascii_case("image"))
+                });
+            let generator = models.iter().find(|m| draws && m.image_generation)?;
+            Some(generator.upstream_id.clone())
+        })
         .unwrap_or_else(|| model.to_owned())
 }
 

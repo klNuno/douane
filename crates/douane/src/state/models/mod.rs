@@ -58,6 +58,9 @@ pub struct Model {
     /// Native provider catalog fields required by its own client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Draws pictures instead of running an agent's turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_generation: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ModelCapabilities {
@@ -118,6 +121,7 @@ impl Default for Model {
             route: None,
             endpoints: vec![],
             metadata: None,
+            image_generation: false,
         }
     }
 }

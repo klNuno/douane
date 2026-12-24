@@ -230,6 +230,34 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_catalog_keeps_every_image_generator_and_marks_it() {
+        let value = serde_json::json!({
+            "models": {
+                "gemini-agent": {"displayName": "Gemini Agent"},
+                "gemini-draw-a": {"displayName": "Draw"},
+                "gemini-draw-b": {"displayName": "Draw"},
+                "gemini-draw-c": {"maxTokens": 65536}
+            },
+            "imageGenerationModelIds": ["gemini-draw-b", "gemini-draw-c"]
+        });
+        let models = super::antigravity_catalog(&value);
+        let mut rows: Vec<_> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str(), m.image_generation))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("gemini-agent", "Gemini Agent", false),
+                ("gemini-draw-a", "Draw", false),
+                ("gemini-draw-b", "Draw", true),
+                ("gemini-draw-c", "gemini-draw-c", true),
+            ]
+        );
+    }
+
+    #[test]
     fn bundled_antigravity_ids_are_the_live_agent_models() {
         let ids: Vec<&str> = super::catalog()
             .iter()

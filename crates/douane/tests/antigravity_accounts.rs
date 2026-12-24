@@ -21,14 +21,25 @@ use tokio::{net::TcpListener, task::JoinHandle};
 struct Plan {
     listed: Vec<&'static str>,
     served: Vec<&'static str>,
+    /// The ids the listing sets apart as image generators.
+    images: Vec<&'static str>,
     asked: Mutex<Vec<String>>,
 }
 
 impl Plan {
     fn new(listed: &[&'static str], served: &[&'static str]) -> Arc<Self> {
+        Self::drawing(listed, served, &[])
+    }
+
+    fn drawing(
+        listed: &[&'static str],
+        served: &[&'static str],
+        images: &[&'static str],
+    ) -> Arc<Self> {
         Arc::new(Self {
             listed: listed.to_vec(),
             served: served.to_vec(),
+            images: images.to_vec(),
             asked: Mutex::new(vec![]),
         })
     }
@@ -85,7 +96,7 @@ async fn listing(State(slot): State<Slot>, headers: HeaderMap) -> Json<Value> {
             )
         })
         .collect();
-    Json(json!({"models": models}))
+    Json(json!({"models": models, "imageGenerationModelIds": plan.images}))
 }
 
 async fn generate(
@@ -346,7 +357,7 @@ async fn a_fallback_catalog_stays_account_scoped_on_later_refreshes() {
     let key = pool.restricted_key();
     let initial = pool.restricted_catalog(&key).await;
     let models = initial["models"].as_array().unwrap();
-    assert_eq!(models.len(), 17, "{initial}");
+    assert_eq!(models.len(), 16, "{initial}");
     assert_eq!(models[0]["name"], "models/gemini-3.8-flash-high");
     assert_eq!(models[0]["displayName"], "Gemini 3.8 Flash");
     pool.state.refresh_models_in(Some("antigravity")).await;
@@ -427,4 +438,80 @@ async fn a_model_no_account_serves_leaves_the_catalog() {
     // The hourly reread still finds it in both listings: it stays out.
     pool.state.refresh_models().await;
     assert!(!listed(&pool.state.models.read().await));
+}
+
+/// The request of Antigravity's own `generate_image` tool, which names a
+/// public Gemini API model whatever the account offers.
+async fn draw(pool: &Pool, key: Option<&str>, modalities: Value) -> (u16, String) {
+    let mut request = pool.client.post(format!(
+        "{}/v1beta/models/gemini-3.1-flash-lite-image:generateContent",
+        pool.url
+    ));
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .json(&json!({
+            "contents":[{"role":"user","parts":[{"text":"a red fox"}]}],
+            "generationConfig":{"imageConfig":{"aspectRatio":"16:9"},"responseModalities":modalities}
+        }))
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn the_image_tool_draws_with_the_accounts_own_image_model() {
+    let listed = ["gemini-3-flash", "gemini-nano-banana-3"];
+    let pool = Pool::new(
+        Plan::new(&["gemini-3-flash"], &["gemini-3-flash"]),
+        Plan::drawing(&listed, &listed, &["gemini-nano-banana-3"]),
+    )
+    .await;
+    let (status, body) = draw(&pool, None, json!(["image"])).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = draw(&pool, None, json!(["TEXT", "IMAGE"])).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(pool.first.1.asked().is_empty());
+    assert_eq!(pool.second.1.asked(), ["gemini-nano-banana-3"; 2]);
+    // An unknown model asked for text stays unknown.
+    let (status, body) = draw(&pool, None, json!(["TEXT"])).await;
+    assert_eq!(status, 503, "{body}");
+    // Nor does a key draw on an account it may not use.
+    let key = pool.restricted_key();
+    let (status, body) = draw(&pool, Some(&key), json!(["image"])).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(pool.second.1.asked().len(), 2);
+}
+
+#[tokio::test]
+async fn an_image_model_the_account_lists_is_kept_as_asked() {
+    let asked = "gemini-3.1-flash-lite-image";
+    // The first generator by id is another one.
+    let listed = ["gemini-3-flash", "gemini-2.5-flash-image", asked];
+    let images = ["gemini-2.5-flash-image", asked];
+    let pool = Pool::new(
+        Plan::drawing(&listed, &listed, &images),
+        Plan::drawing(&listed, &listed, &images),
+    )
+    .await;
+    let (status, body) = draw(&pool, None, json!(["image"])).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(pool.first.1.asked(), [asked]);
+}
+
+#[tokio::test]
+async fn image_models_are_not_offered_as_agent_models() {
+    let listed = ["gemini-3-flash", "gemini-nano-banana-3"];
+    let plan = || Plan::drawing(&listed, &listed, &["gemini-nano-banana-3"]);
+    let pool = Pool::new(plan(), plan()).await;
+    let catalog = pool.restricted_catalog(&pool.restricted_key()).await;
+    let names: Vec<&str> = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert_eq!(names, ["models/gemini-3-flash"]);
 }

@@ -153,7 +153,8 @@ pub async fn muse_models(
 }
 /// The Gemini API model list, for Antigravity's own clients pointed at douane
 /// as a custom gateway: the Antigravity models this client may use, by their
-/// provider ids.
+/// provider ids. An image generator is left out: these clients run each listed
+/// model as an agent, and read no picture from its turns.
 pub async fn gemini_models(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -163,6 +164,7 @@ pub async fn gemini_models(
         Err(refusal) => return error(StatusCode::UNAUTHORIZED, refusal.message()),
     };
     let mut rows = state.antigravity_catalog_for(&client).await;
+    rows.retain(|m| !m.image_generation);
     rows.sort_by_key(|m| catalog_rank(m.provider, &m.upstream_id));
     let models: Vec<_> = rows
         .iter()

@@ -191,7 +191,10 @@ AGY_LLM_GATEWAY_API_KEY=<douane client key>
 The model picker (`/v1beta/models`) lists the Antigravity models the key may
 use, by their provider ids. The client names a leveled model by its family and
 sends the level (`gemini-3.8-flash` with `thinkingLevel: low`); douane sends it
-to `gemini-3.8-flash-low` when the catalog lists that id. Requests and answers
+to `gemini-3.8-flash-low` when the catalog lists that id. Image generators are
+left out of the picker, since the agent reads no picture from a conversation
+model; its own `generate_image` tool uses them, and douane sends that request
+to the image generator the accounts offer. Requests and answers
 cross unchanged apart from Cloud Code's envelope. The client keeps its own
 signed history: a session that carries signed turns stays on the account that
 signed them while it can serve. When that account is limited or out of quota,
