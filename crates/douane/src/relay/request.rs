@@ -941,6 +941,9 @@ impl RelayRequest {
                 }
             }
         }
+        if !native && to == Dialect::Messages && crate::cache_markers::accepted(account, &url) {
+            crate::cache_markers::apply(&mut translated, value, from);
+        }
         // The client's format had no place for a cache key; its session does.
         if !native
             && matches!(to, Dialect::Chat | Dialect::Responses)

@@ -391,3 +391,95 @@ async fn a_cache_key_is_never_replaced_nor_sent_to_an_unknown_host() {
     let sent = route.send("/v1/chat/completions", &body).await.body;
     assert!(sent.get("prompt_cache_key").is_none(), "{sent}");
 }
+
+fn markers(body: &Value) -> usize {
+    body.to_string().matches("\"cache_control\"").count()
+}
+
+fn chat_client(model: &str) -> Value {
+    json!({"model":model,"max_tokens":32,"messages":[
+        {"role":"system","content":[{"type":"text","text":RULES}]},
+        {"role":"user","content":"first"},
+        {"role":"assistant","content":"answer"},
+        {"role":"user","content":[{"type":"text","text":"second"}]}],
+        "tools":[{"type":"function","function":{"name":"a","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"b","parameters":{"type":"object"}}}]})
+}
+
+#[tokio::test]
+async fn a_chat_client_on_claude_gets_its_prefix_marked() {
+    let marker = json!({"type":"ephemeral"});
+    for (account, host, model) in [
+        (
+            subscription("claude", "claude-opus-5-6"),
+            "claude.example.test",
+            "claude/claude-opus-5-6",
+        ),
+        (custom("messages", "m"), "openrouter.ai", "custom/m"),
+    ] {
+        let route = Route::new(account, host).await;
+        let sent = route
+            .send("/v1/chat/completions", &chat_client(model))
+            .await
+            .body;
+        assert_eq!(markers(&sent), 3, "{sent}");
+        assert_eq!(sent["tools"][1]["cache_control"], marker);
+        assert_eq!(
+            sent["system"],
+            json!([{"type":"text","text":RULES,"cache_control":marker}])
+        );
+        assert_eq!(sent["messages"][2]["content"][0]["cache_control"], marker);
+    }
+    // Nothing appears in a request that has no tools and no system prompt.
+    let route = Route::new(
+        subscription("claude", "claude-opus-5-6"),
+        "claude.example.test",
+    )
+    .await;
+    let bare = json!({"model":"claude/claude-opus-5-6","max_tokens":32,
+        "messages":[{"role":"user","content":"hi"}]});
+    let sent = route.send("/v1/chat/completions", &bare).await.body;
+    assert_eq!(
+        sent,
+        json!({"model":"claude-opus-5-6","max_tokens":32,"messages":[{"role":"user",
+            "content":[{"type":"text","text":"hi","cache_control":marker}]}]})
+    );
+    // An endpoint not known to take them receives none of Douane's own.
+    let route = Route::new(custom("messages", "m"), "strict.example.test").await;
+    let sent = route
+        .send("/v1/chat/completions", &chat_client("custom/m"))
+        .await
+        .body;
+    assert_eq!(markers(&sent), 0, "{sent}");
+    assert_eq!(sent["system"], RULES);
+}
+
+#[tokio::test]
+async fn a_chat_clients_own_markers_win() {
+    let hour = json!({"type":"ephemeral","ttl":"1h"});
+    let mut body = chat_client("claude/claude-opus-5-6");
+    body["messages"][0]["content"][0]["cache_control"] = hour.clone();
+    body["tools"][1]["cache_control"] = hour.clone();
+    let claude = Route::new(
+        subscription("claude", "claude-opus-5-6"),
+        "claude.example.test",
+    )
+    .await;
+    let sent = claude.send("/v1/chat/completions", &body).await.body;
+    assert_eq!(markers(&sent), 3, "{sent}");
+    assert_eq!(sent["system"][0]["cache_control"], hour);
+    assert_eq!(sent["tools"][1]["cache_control"], hour);
+    // Douane's own comes after them: a shorter one may not come first.
+    assert_eq!(
+        sent["messages"][2]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+
+    // Claude refuses a fifth marker: the ones of the longest prefixes stay.
+    let part = |n: usize| json!({"type":"text","text":format!("part {n}"),"cache_control":hour});
+    body["messages"][3]["content"] = json!([part(0), part(1), part(2)]);
+    let sent = claude.send("/v1/chat/completions", &body).await.body;
+    assert_eq!(markers(&sent), 4, "{sent}");
+    assert_eq!(markers(&sent["messages"]), 3);
+    assert_eq!(markers(&sent["tools"]), 0);
+}
