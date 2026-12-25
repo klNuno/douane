@@ -885,6 +885,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_auto_model_spends_every_quota_before_paid_credits() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("auth");
+        config.server.database = directory.path().join("requests.sqlite");
+        let state = AppState::new(config, None).unwrap();
+        for account in [
+            json!({"type":"codex","access_token":"fixture","account_id":"paid","name":"paid"}),
+            json!({"type":"openai_compatible","route":"other","api_key":"fixture",
+                "base_url":"http://127.0.0.1:9/v1"}),
+        ] {
+            let account = state.accounts.import(account, None).await.unwrap();
+            if account.provider == SubscriptionProvider::Codex {
+                state
+                    .quotas
+                    .insert_for_test(credits_only(&account.id))
+                    .await;
+            }
+        }
+        let sources = ["codex/gpt-5.5", "missing/gpt-5.5", "other/gpt-5.5"].map(String::from);
+        let (routes, _) = state
+            .auto_routes("auto/gpt", &sources, None, None, true)
+            .await
+            .unwrap();
+        let order: Vec<_> = routes.iter().map(|route| route.id.as_str()).collect();
+        assert_eq!(order, ["other/gpt-5.5", "codex/gpt-5.5"]);
+    }
+
+    #[tokio::test]
     async fn a_session_leaves_usage_credits_only_for_subscription_quota() {
         let directory = tempfile::TempDir::new().unwrap();
         let mut config = Config::default();

@@ -275,7 +275,7 @@ fn chat(model: &str) -> Value {
 }
 
 #[tokio::test]
-async fn mistral_chat_omits_empty_reasoning_after_a_tool_call() {
+async fn mistral_chat_omits_the_reasoning_of_earlier_answers() {
     let seen = Arc::new(Upstream::default());
     let mistral = serve(
         Router::new()
@@ -287,7 +287,7 @@ async fn mistral_chat_omits_empty_reasoning_after_a_tool_call() {
                 "/v1/chat/completions",
                 post(async |state, uri, headers, body: Bytes| {
                     let request: Value = serde_json::from_slice(&body).unwrap();
-                    if request["messages"][2].get("reasoning_content") == Some(&json!("")) {
+                    if request["messages"][2].get("reasoning_content").is_some() {
                         return (
                             StatusCode::UNPROCESSABLE_ENTITY,
                             Json(json!({"detail":[{"type":"extra_forbidden",
@@ -336,6 +336,10 @@ async fn mistral_chat_omits_empty_reasoning_after_a_tool_call() {
             {"role":"tool","tool_call_id":"call1","content":"ok"}
         ]
     });
+    let (status, response) = gateway.post("/v1/chat/completions", body.clone()).await;
+    assert_eq!(status, 200, "{response}");
+    // The reasoning another provider wrote earlier in the conversation.
+    body["messages"][2]["reasoning_content"] = json!("The tool knows.");
     let (status, response) = gateway.post("/v1/chat/completions", body.clone()).await;
     assert_eq!(status, 200, "{response}");
     body["model"] = json!("other/deepseek-v4-1-flash-1017");
@@ -736,6 +740,7 @@ async fn an_endpoint_route_must_not_shadow_a_provider() {
         "claude",
         "openai",
         "copilot",
+        "auto",
         "Deep Seek",
         "-x",
         long.as_str(),
