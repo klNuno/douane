@@ -339,14 +339,14 @@ mod tests {
             opening: "hello".into(),
         };
         let mut cache = PromptCache::default();
-        let long_ago = Instant::now() - FIVE_MINUTES * 2;
-        for (account, lifetime) in [("a", HOUR), ("a", FIVE_MINUTES)] {
-            cache.accepted(&prefix, account, long_ago, lifetime, Arc::default(), None);
-        }
-        assert_eq!(cache.holder(&prefix).as_deref(), Some("a"));
-        // Another account starts from nothing.
-        cache.accepted(&prefix, "b", long_ago, FIVE_MINUTES, Arc::default(), None);
-        assert_eq!(cache.holder(&prefix), None);
+        let start = Instant::now();
+        let mut accepted = |account: &str, lifetime| {
+            cache.accepted(&prefix, account, start, lifetime, Arc::default(), None);
+            cache.prefixes[&prefix].warm_until - start
+        };
+        assert_eq!(accepted("a", HOUR), HOUR);
+        assert_eq!(accepted("a", FIVE_MINUTES), HOUR);
+        assert_eq!(accepted("b", FIVE_MINUTES), FIVE_MINUTES, "starts over");
     }
 
     #[test]
