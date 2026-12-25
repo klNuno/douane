@@ -405,6 +405,11 @@ async fn run(mut downstream: WebSocket, state: Arc<AppState>, headers: HeaderMap
         };
     // Codex and a plain OpenAI endpoint keep a native socket; every other
     // pool, custom routes included, goes through the HTTP bridge.
+    // An auto model does too, so each turn can change source.
+    if relay::auto_model(&state, &initial).await.is_some() {
+        crate::socket_compat::run(downstream, &state, headers, initial, admission).await;
+        return;
+    }
     if let Some(account) = candidates.first().filter(|a| {
         !(a.provider == SubscriptionProvider::Codex
             || (a.provider == SubscriptionProvider::OpenaiCompatible && a.route.is_none()))

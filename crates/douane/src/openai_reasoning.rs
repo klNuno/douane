@@ -242,9 +242,63 @@ pub(crate) fn configure(
     }
 }
 
+/// Rewrites a Chat request for an auto model, whose client cannot know which
+/// upstream answers. DeepSeek's own fields (`thinking`, `store`) are refused by
+/// Mistral and Fireworks, while every source takes `reasoning_effort`, with
+/// `none` for thinking switched off, which their lists often leave out; another
+/// effort the source does not list becomes the nearest one it does, or leaves.
+pub(crate) fn portable(request: &mut Value, thinking: Option<&Value>) {
+    let Some(body) = request.as_object_mut() else {
+        return;
+    };
+    body.remove("store");
+    if body
+        .remove("thinking")
+        .is_some_and(|thinking| thinking["type"] == "disabled")
+    {
+        body.insert("reasoning_effort".into(), "none".into());
+    }
+    let Some(levels) = thinking.and_then(|t| t["levels"].as_array()) else {
+        return;
+    };
+    let levels: Vec<String> = levels
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let Some(wanted) = body.get("reasoning_effort").and_then(Value::as_str) else {
+        return;
+    };
+    match choose(&levels, wanted) {
+        Some(level) => {
+            body.insert("reasoning_effort".into(), level.into());
+        }
+        None if wanted == "none" && !levels.is_empty() => {}
+        None => {
+            body.remove("reasoning_effort");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_auto_model_sends_only_efforts_its_source_can_take() {
+        let sent = |effort: &str, levels: Value| {
+            let mut body = json!({"reasoning_effort": effort});
+            portable(&mut body, Some(&json!({"levels": levels})));
+            body["reasoning_effort"].as_str().map(str::to_owned)
+        };
+        let listed = json!(["low", "high"]);
+        assert_eq!(sent("medium", listed.clone()).as_deref(), Some("high"));
+        assert_eq!(sent("max", listed.clone()).as_deref(), Some("high"));
+        // Lists leave `none` out although the upstream takes it.
+        assert_eq!(sent("none", listed).as_deref(), Some("none"));
+        assert_eq!(sent("high", json!([])), None);
+        assert_eq!(sent("none", json!([])), None);
+    }
     use serde_json::json;
 
     fn levels(list: &[&str]) -> Vec<String> {

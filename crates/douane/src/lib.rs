@@ -10,6 +10,7 @@ pub mod management;
 pub mod models_dev;
 mod openai_reasoning;
 mod openrouter;
+mod prompt_cache;
 pub mod quota_history;
 pub mod quota_view;
 mod refusal;
@@ -60,6 +61,7 @@ pub async fn serve(
         result = &mut server => Some(result),
         _ = on_signal => None,
     };
+    state.drain();
     let grace = Duration::from_secs(state.config.read().await.server.shutdown_grace_seconds);
     let in_flight = || state.ledger.in_flight.load(Ordering::Relaxed);
     tracing::info!(

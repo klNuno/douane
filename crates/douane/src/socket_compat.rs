@@ -171,6 +171,7 @@ async fn pump(
     }
     let mut decoder = Frames::default();
     let mut history = None;
+    let mut done: Vec<(u64, Value)> = vec![];
     let mut total = 0;
     loop {
         let next = stream.next().await;
@@ -215,6 +216,10 @@ async fn pump(
             }
         };
         for frame in frames {
+            if frame["type"] == "response.output_item.done" && frame["item"].is_object() {
+                let index = frame["output_index"].as_u64().unwrap_or(done.len() as u64);
+                done.push((index, frame["item"].clone()));
+            }
             if matches!(
                 frame["type"].as_str(),
                 Some("response.completed" | "response.incomplete")
@@ -223,14 +228,23 @@ async fn pump(
                 if let (Some(id), Some(output)) =
                     (response["id"].as_str(), response["output"].as_array())
                 {
+                    // Codex completes with an empty `output`: the items it
+                    // sent on the way are the answer the next turn builds on.
+                    done.sort_by_key(|(index, _)| *index);
+                    let output = if output.is_empty() {
+                        done.drain(..).map(|(_, item)| item).collect()
+                    } else {
+                        output.clone()
+                    };
                     let bytes = serde_json::to_vec(&items)
                         .map_or(HISTORY_BYTES + 1, |value| value.len())
-                        + serde_json::to_vec(output).map_or(HISTORY_BYTES + 1, |value| value.len());
+                        + serde_json::to_vec(&output)
+                            .map_or(HISTORY_BYTES + 1, |value| value.len());
                     if bytes <= HISTORY_BYTES {
                         history = Some(History {
                             id: id.into(),
                             input: items.clone(),
-                            output: output.clone(),
+                            output,
                             bytes,
                         });
                     }

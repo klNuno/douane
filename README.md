@@ -236,7 +236,7 @@ Any OpenAI-, Anthropic- or Responses-compatible API becomes a route: its keys se
 
 | Field | Meaning |
 | --- | --- |
-| `route` | Model prefix: 1 to 32 lowercase letters, digits, `-` or `_`, never a provider's name |
+| `route` | Model prefix: 1 to 32 lowercase letters, digits, `-` or `_`, never a provider's name nor `auto` |
 | `base_url` | The API root, usually ending in `/v1` |
 | `dialect` | What the API speaks: `chat`, `responses` or `messages`; douane translates the client's format to it. Absent forwards the client's format unchanged |
 | `models` | Model ids to serve; empty serves every model the API lists at `/v1/models` |
@@ -266,6 +266,20 @@ Custom endpoints and OpenCode Go take what their own listing leaves out (effort 
 
 On OpenRouter, `:batch` rows are left out and each base chat model offers OpenRouter's provider sorting as speed tiers: `service_tier: "priority"` (or `"fast"`) in Chat Completions and Responses, or `speed: "fast"` in Messages, sends the model as `:nitro` (fastest providers first), and `service_tier: "flex"` as `:floor` (cheapest first). The tier field leaves the request; a tier the model does not offer is ignored.
 
+## Auto models
+
+An auto model is one id served by several of your sources, for a model you have through more than one subscription. Add it to the configuration file and restart douane:
+
+```toml
+[auto_models.deepseek-flash]
+name = "DeepSeek Flash"
+models = ["deepseek/deepseek-flash", "opencode_go/deepseek-v4.1-flash"] # first choice first
+```
+
+Clients then see `auto/deepseek-flash` beside the sources, which stay listed under their own ids. Each request goes to the first source with quota left, paid credits of a subscription after every quota; one that refuses for quota, is down or does not serve the model gives way to the next before anything reaches the client. A conversation stays on the source that last answered it, which holds its prompt cache. douane never uses a source you did not list.
+
+The answer names its source in the `x-douane-source` header, and the model's row in `/v1/models` lists the ones the calling client can reach in `sources`, with the smallest context and output limits of its sources. Chat requests lose DeepSeek's own `thinking` and `store` fields, which other hosts refuse: `thinking` switched off becomes `reasoning_effort: "none"`. When every source is out of quota, the refusal's `retry-after` is the first one back. The Models page switches an auto model off like any other. Auto models do not go through the Gemini API.
+
 ## Routing and quotas
 
 Pick a strategy in **Settings**, globally or per provider. It applies to new conversations:
@@ -273,14 +287,18 @@ Pick a strategy in **Settings**, globally or per provider. It applies to new con
 | Strategy | Behaviour |
 | --- | --- |
 | `smart` (default) | Sends 90 % of new conversations to the account whose weekly reset comes within 48 hours, until it is exhausted; otherwise weighs remaining quota against time left, with 20 % plain rotation |
-| `reset-first` | Uses the account with the nearest weekly reset, and moves running conversations back to it as soon as it is eligible again |
+| `reset-first` | Uses the account with the nearest weekly reset, and moves running conversations back to it once their prompt cache has expired |
 | `fill-first` | Uses the first eligible account until it becomes unavailable |
-| `manual` | Uses the accounts in the order set in **Settings > Consumption order** (`account_order`, account ids per provider; accounts left out follow), and moves running conversations back to the first one as soon as it is eligible again |
+| `manual` | Uses the accounts in the order set in **Settings > Consumption order** (`account_order`, account ids per provider; accounts left out follow), and moves running conversations back to the first one once their prompt cache has expired |
 | `round-robin` | Rotates through eligible accounts |
 
-**Keep Fable** (`keep_fable`, off by default) works with every strategy: Claude models other than Fable go first to the accounts whose Fable week is used up, for the whole account or for the calling client's share, so the accounts that still have Fable keep their week for it. A running conversation moves to such an account when one becomes eligible.
+**Keep Fable** (`keep_fable`, off by default) works with every strategy: Claude models other than Fable go first to the accounts whose Fable week is used up, for the whole account or for the calling client's share, so the accounts that still have Fable keep their week for it. A running conversation moves to such an account once its prompt cache has expired.
 
-A conversation stays on its account while that account is eligible. douane recognises Codex, Claude and OpenCode session ids, `session_id` headers and `prompt_cache_key`, and keeps Claude cache controls untouched. A custom client should send one stable id per conversation. The affinity table holds 10,000 conversations for 24 hours of inactivity, in memory.
+A conversation stays on its account while that account is eligible. douane recognises Codex, Claude and OpenCode session ids, `session_id` headers and `prompt_cache_key`, and keeps Claude cache controls untouched unless `claude_short_cache` is on. A custom client should send one stable id per conversation. The affinity table holds 10,000 conversations for 24 hours of inactivity, in memory.
+
+Claude caches a prompt per account, so a conversation that changes account pays to write its whole context again. While that cache is alive (an hour or five minutes after the last request, as the client asked), the conversation and its copies stay on the account that holds it, whatever the strategy and `keep_fable` say. It moves when that account can no longer serve it, after a compaction, or, with `reset-first` and `manual`, when the account they prefer has 5 % or more left in every window within `free_before_reset_hours` of its weekly reset.
+
+**Short cache** (`claude_short_cache = true` under `[settings]`, off by default) asks Claude for its five-minute cache where the client asks for the one-hour one, which costs 60 % more to write. douane then sends the last request again with no answer asked, every four and a half minutes and at most three times after an answer or six times during a tool call, counted from the start of the request, so that the cache outlives ordinary pauses. It does so only while the account could serve that client's next request. These requests appear in the call log with no output, and one that Claude refuses counts as an error. Their bodies stay in memory, 256 MB at most.
 
 When an account is refused, it rests until the provider's own reset (its `retry-after`, Claude's rejected window, Codex's exhausted window), then returns. When a later quota read shows the exhausted Claude or Codex window back at 100 %, the account returns at once, even before that deadline. Accounts whose subscription quota is gone but which still hold usable credits stay available behind accounts with quota left.
 

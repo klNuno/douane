@@ -61,7 +61,7 @@ export type Strategy = 'round-robin' | 'fill-first' | 'reset-first' | 'manual' |
 export type QuotaDisplay = 'accounts' | 'average';
 export type QuotaWindowChoice = { hidden?: string[]; primary?: string | null };
 export type ApiCredit = { observed_at: string; expires_at?: string | null; remaining_usd?: number | null; limit_usd?: number | null };
-export type Settings = { api_credits?: Record<string, ApiCredit>; strategy: Strategy; quota_refresh_seconds: number; request_timeout_seconds: number; default_provider: string | null; provider_strategies?: Record<string, Strategy>; account_order?: Record<string, string[]>; keep_fable?: boolean; quota_display?: Record<string, QuotaDisplay>; quota_windows?: Record<string, QuotaWindowChoice>; show_provider_pace?: boolean; free_before_reset_hours?: number; share_release?: ShareRelease; plan_weights?: PlanWeights };
+export type Settings = { api_credits?: Record<string, ApiCredit>; strategy: Strategy; quota_refresh_seconds: number; request_timeout_seconds: number; default_provider: string | null; provider_strategies?: Record<string, Strategy>; account_order?: Record<string, string[]>; keep_fable?: boolean; claude_short_cache?: boolean; quota_display?: Record<string, QuotaDisplay>; quota_windows?: Record<string, QuotaWindowChoice>; show_provider_pace?: boolean; free_before_reset_hours?: number; share_release?: ShareRelease; plan_weights?: PlanWeights };
 /** Pool weight per provider id, then per subscription id, in (0, 1000]; absent means the plan multiplier, its published ratio, or 1. */
 export type PlanWeights = Record<string, Record<string, number>>;
 /** When unused client shares stop being reserved: the last seventh of a window, or only `free_before_reset_hours` before the weekly reset. */
