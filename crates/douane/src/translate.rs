@@ -116,9 +116,11 @@ fn late_system(content: &Value) -> Option<String> {
     (!text.is_empty()).then(|| format!("{open}{text}{close}"))
 }
 
+/// For a content part, or a message's whole content when it is a string.
 pub(crate) fn is_late_system(part: &Value) -> bool {
     part["text"]
         .as_str()
+        .or(part.as_str())
         .is_some_and(|text| text.starts_with(LATE_SYSTEM.0) && text.ends_with(LATE_SYSTEM.1))
 }
 

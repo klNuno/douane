@@ -246,6 +246,7 @@ pub(super) fn copilot_wire(client: Dialect, endpoints: &[String]) -> Dialect {
 pub(crate) fn copilot_initiator(body: &Value, wire: Dialect, native: bool) -> &'static str {
     let late = |item: &Value| {
         matches!(item["role"].as_str(), Some("system" | "developer"))
+            || translate::is_late_system(&item["content"])
             || item["content"].as_array().is_some_and(|parts| {
                 !parts.is_empty() && parts.iter().all(translate::is_late_system)
             })

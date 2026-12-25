@@ -33,6 +33,21 @@ fn a_reminder_kept_in_place_does_not_change_who_started_a_copilot_turn() {
             assert_eq!(copilot_initiator(&sent, wire, false), initiator, "{sent}");
         }
     }
+    // Chat gives a text-only message its text as a string.
+    let reminder = "<system-reminder>\nx\n</system-reminder>";
+    for (last, initiator) in [(reminder, "agent"), ("my question", "user")] {
+        let messages = json!({"model":"m","max_tokens":9,"messages":[
+            {"role":"user","content":"go"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]},
+            {"role":"user","content":[{"type":"text","text":last}]}]});
+        let sent = translate::request(&messages, Dialect::Messages, Dialect::Chat).unwrap();
+        assert_eq!(
+            copilot_initiator(&sent, Dialect::Chat, false),
+            initiator,
+            "{sent}"
+        );
+    }
 }
 
 fn fixture_account(provider: SubscriptionProvider) -> AccountCredential {
