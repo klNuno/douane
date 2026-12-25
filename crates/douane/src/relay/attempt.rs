@@ -175,10 +175,18 @@ async fn relay_request(
             }
         }
     }
-    if tried.is_empty()
-        && let Some(answer) = gone
-    {
-        return answer;
+    if tried.is_empty() {
+        if let Some(until) = request.auto_back {
+            let mut answer = error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "the sources of this model that can serve it are out of quota",
+            );
+            super::wait_until(&mut answer, until, false);
+            return answer;
+        }
+        if let Some(answer) = gone {
+            return answer;
+        }
     }
     let mut answer = match (last_native, last_reason) {
         (Some(refusal), _) => refusal,

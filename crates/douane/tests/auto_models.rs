@@ -94,6 +94,28 @@ async fn answer(
     .into_response()
 }
 
+/// Codex's way to end a Responses stream: the items on the way, then an empty
+/// `output`.
+async fn respond(State(upstream): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response {
+    upstream.seen.lock().unwrap().push(("kept".into(), body));
+    let events = [
+        json!({"type":"response.created","response":{"id":"resp_1","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message",
+            "role":"assistant","content":[{"type":"output_text","text":"first answer"}]}}),
+        json!({"type":"response.completed","response":{"id":"resp_1","output":[]}}),
+    ];
+    let body: String = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    ([("content-type", "text/event-stream")], body).into_response()
+}
+
 struct Gateway {
     key: String,
     state: Arc<AppState>,
@@ -120,6 +142,7 @@ impl Gateway {
                     }),
                 )
                 .route("/v1/chat/completions", post(answer))
+                .route("/v1/responses", post(respond))
                 .with_state(upstream.clone()),
         )
         .await;
@@ -146,11 +169,16 @@ impl Gateway {
                 ..Default::default()
             })
             .unwrap();
-        for route in ["one", "two", "paid"] {
+        for (route, dialect) in [
+            ("one", "chat"),
+            ("two", "chat"),
+            ("paid", "chat"),
+            ("kept", "responses"),
+        ] {
             state
                 .accounts
                 .import(
-                    json!({"type":"openai_compatible","route":route,"dialect":"chat",
+                    json!({"type":"openai_compatible","route":route,"dialect":dialect,
                         "base_url":format!("{}/v1", upstream_server.url),"api_key":route}),
                     None,
                 )
@@ -217,6 +245,18 @@ impl Gateway {
             .lock()
             .unwrap()
             .insert(key.into(), (StatusCode::from_u16(status).unwrap(), retry));
+    }
+
+    async fn socket(&self) -> Socket {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut upgrade = format!("{}/v1/responses", self.server.url.replace("http", "ws"))
+            .into_client_request()
+            .unwrap();
+        upgrade.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.key).parse().unwrap(),
+        );
+        tokio_tungstenite::connect_async(upgrade).await.unwrap().0
     }
 
     async fn switch(&self, id: &str, enabled: bool) {
@@ -335,6 +375,10 @@ async fn a_quota_refusal_stays_the_answer_when_the_other_source_lacks_the_model(
         .parse()
         .unwrap();
     assert!((500..=600).contains(&wait), "{wait}");
+    // The next request leaves `one` out before asking: same answer.
+    let refused = gateway.send("a", json!({})).await;
+    assert_eq!(refused.status(), 429);
+    assert!(refused.headers().contains_key("retry-after"));
 }
 
 #[tokio::test]
@@ -393,41 +437,65 @@ async fn a_streamed_answer_names_its_source() {
 }
 
 #[tokio::test]
-async fn a_websocket_conversation_changes_source_between_turns() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+async fn an_unknown_auto_model_reaches_no_provider() {
     let gateway = Gateway::new().await;
-    let mut upgrade = format!(
-        "{}/v1/responses",
-        gateway.server.url.replace("http://", "ws://")
+    gateway.state.config.write().await.settings.default_provider = Some("one".into());
+    let refused = gateway
+        .send("a", json!({"model":"auto/deepseek-flsh"}))
+        .await;
+    assert_eq!(refused.status(), 503);
+    assert!(gateway.upstream.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_websocket_turn_builds_on_an_answer_that_ended_with_an_empty_output() {
+    let gateway = Gateway::new().await;
+    let mut socket = gateway.socket().await;
+    turn(&mut socket, json!({"model":"kept/flash","input":"hi"})).await;
+    turn(
+        &mut socket,
+        json!({"model":"kept/flash","input":"and?","previous_response_id":"resp_1"}),
     )
-    .into_client_request()
-    .unwrap();
-    upgrade.headers_mut().insert(
-        "authorization",
-        format!("Bearer {}", gateway.key).parse().unwrap(),
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
-    for expected in ["one", "two"] {
-        let turn = json!({"type":"response.create","model":AUTO,"stream":true,
-            "input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]});
-        socket
-            .send(Message::Text(turn.to_string().into()))
-            .await
-            .unwrap();
-        let last = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
-                    let event: Value = serde_json::from_str(&text).unwrap();
-                    assert_ne!(event["type"], "error", "{event}");
-                    if event["type"] == "response.completed" {
-                        break event;
-                    }
-                }
-            }
-        })
+    .await;
+    let seen = gateway.upstream.seen.lock().unwrap();
+    let sent = seen.last().unwrap().1["input"].to_string();
+    assert!(sent.contains("first answer"), "{sent}");
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Sends one turn and returns its `response.completed`.
+async fn turn(socket: &mut Socket, mut request: Value) -> Value {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    request["type"] = json!("response.create");
+    request["stream"] = json!(true);
+    socket
+        .send(Message::Text(request.to_string().into()))
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(event["type"], "error", "{event}");
+                if event["type"] == "response.completed" {
+                    return event;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_websocket_conversation_changes_source_between_turns() {
+    let gateway = Gateway::new().await;
+    let mut socket = gateway.socket().await;
+    for expected in ["one", "two"] {
+        let last = turn(&mut socket, json!({"model":AUTO,"input":"hi"})).await;
         assert!(last.to_string().contains(expected), "{last}");
         gateway.refuse("one", 429, Some(3600));
     }

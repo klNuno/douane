@@ -153,6 +153,13 @@ impl AppState {
             .unwrap_or((None, requested));
         let explicit = match prefix {
             Some(pool) => Some(pool),
+            // A misspelled or removed auto model must not reach the default pool.
+            None if requested
+                .split_once('/')
+                .is_some_and(|(prefix, _)| prefix == crate::settings::AUTO_ROUTE) =>
+            {
+                return Err("unknown auto model".into());
+            }
             // A saved Antigravity default names no pool outside the Gemini
             // API: a bare id there goes to whichever other pool serves it.
             None => {
