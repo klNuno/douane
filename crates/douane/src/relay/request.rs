@@ -195,8 +195,9 @@ pub(super) fn copilot_wire(client: Dialect, endpoints: &[String]) -> Dialect {
 }
 
 /// Copilot bills a premium request for each turn its user starts; tool
-/// results and other follow-ups are the agent's own and say so.
-pub(crate) fn copilot_initiator(body: &Value, wire: Dialect) -> &'static str {
+/// results and other follow-ups are the agent's own and say so. A system
+/// message that translation left in place starts no turn: what precedes it does.
+pub(crate) fn copilot_initiator(body: &Value, wire: Dialect, native: bool) -> &'static str {
     let user_turn = match wire {
         Dialect::Messages => body["messages"]
             .as_array()
@@ -205,14 +206,22 @@ pub(crate) fn copilot_initiator(body: &Value, wire: Dialect) -> &'static str {
                 last["role"] == "user"
                     && (last["content"].is_string()
                         || last["content"].as_array().is_some_and(|parts| {
-                            parts.iter().any(|part| part["type"] != "tool_result")
+                            parts.iter().any(|part| {
+                                part["type"] != "tool_result"
+                                    && (native || !translate::is_late_system(part))
+                            })
                         }))
             }),
         Dialect::Responses => {
             body["input"].is_string()
                 || body["input"]
                     .as_array()
-                    .and_then(|items| items.last())
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .rev()
+                            .find(|item| native || item["role"] != "developer")
+                    })
                     .is_some_and(|last| last["role"] == "user")
         }
         _ => body["messages"]
@@ -902,7 +911,7 @@ impl RelayRequest {
         if account.provider == SubscriptionProvider::Copilot {
             request_headers.insert(
                 "x-initiator",
-                header::HeaderValue::from_static(copilot_initiator(&translated, to)),
+                header::HeaderValue::from_static(copilot_initiator(&translated, to, native)),
             );
             if copilot_vision(&translated, to) {
                 request_headers.insert(

@@ -15,6 +15,23 @@ fn no_client_key_header_reaches_the_provider() {
     assert!(sent.values().all(|v| v != "dk_client"), "{sent:?}");
 }
 
+#[test]
+fn a_reminder_kept_in_place_does_not_change_who_started_a_copilot_turn() {
+    let call = json!({"id":"t1","type":"function","function":{"name":"read","arguments":"{}"}});
+    let user = json!([{"role":"user","content":"go"}, {"role":"system","content":"reminder"}]);
+    let tool = json!([{"role":"user","content":"go"},
+        {"role":"assistant","content":null,"tool_calls":[call]},
+        {"role":"tool","tool_call_id":"t1","content":"done"},
+        {"role":"system","content":"reminder"}]);
+    for (messages, initiator) in [(user, "user"), (tool, "agent")] {
+        let chat = json!({"model":"m","messages":messages});
+        for wire in [Dialect::Messages, Dialect::Responses] {
+            let sent = translate::request(&chat, Dialect::Chat, wire).unwrap();
+            assert_eq!(copilot_initiator(&sent, wire, false), initiator, "{sent}");
+        }
+    }
+}
+
 fn fixture_account(provider: SubscriptionProvider) -> AccountCredential {
     serde_json::from_value(json!({
         "id":"fixture-account", "name":"fixture", "provider":provider,

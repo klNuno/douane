@@ -1,0 +1,324 @@
+//! What each provider's prompt cache needs from two turns of one conversation:
+//! the body of the first one stays the start of the second.
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{OriginalUri, State},
+    http::{HeaderMap, Method},
+    response::{IntoResponse, Response},
+};
+use douane::{
+    settings::Config,
+    state::AppState,
+    translate::{self, Dialect},
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, task::JoinHandle};
+
+const RULES: &str = "RULES";
+const REMINDER: &str = "REMINDER";
+
+struct Sent {
+    headers: HeaderMap,
+    bytes: Bytes,
+    body: Value,
+}
+
+type Seen = Arc<Mutex<Vec<Sent>>>;
+
+/// Records every request and answers it in the format of its path.
+async fn answer(
+    State(seen): State<Seen>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if method == Method::GET {
+        return Json(json!({"data":[]})).into_response();
+    }
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let stream = body["stream"] == true;
+    seen.lock().unwrap().push(Sent {
+        headers,
+        bytes,
+        body,
+    });
+    if uri.path().ends_with("/messages") {
+        return Json(
+            json!({"id":"msg_1","type":"message","role":"assistant","model":"m",
+            "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+            "usage":{"input_tokens":3,"output_tokens":1}}),
+        )
+        .into_response();
+    }
+    if uri.path().ends_with("/responses") {
+        let response = json!({"id":"resp_1","object":"response","status":"completed","model":"m",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+            "usage":{"input_tokens":3,"output_tokens":1}});
+        if stream {
+            let event = json!({"type":"response.completed","response":response});
+            return (
+                [("content-type", "text/event-stream")],
+                format!("event: response.completed\ndata: {event}\n\n"),
+            )
+                .into_response();
+        }
+        return Json(response).into_response();
+    }
+    Json(json!({"id":"chat_1","object":"chat.completion","model":"m",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":3,"completion_tokens":1}}))
+    .into_response()
+}
+
+async fn serve(router: Router) -> (std::net::SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (address, task)
+}
+
+/// One account behind the gateway, and everything its provider receives.
+struct Route {
+    seen: Seen,
+    url: String,
+    client: reqwest::Client,
+    tasks: [JoinHandle<()>; 2],
+    _directory: TempDir,
+}
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(JoinHandle::abort);
+    }
+}
+
+impl Route {
+    /// `host` names the provider in the account's address; only this client
+    /// resolves it, to the loopback server.
+    async fn new(mut account: Value, host: &str) -> Self {
+        let seen = Seen::default();
+        let (address, upstream) =
+            serve(Router::new().fallback(answer).with_state(seen.clone())).await;
+        let base = format!("http://{host}:{}", address.port());
+        account["base_url"] = json!(match account["type"].as_str() {
+            Some("openai_compatible") => format!("{base}/v1"),
+            _ => base,
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("accounts");
+        config.server.database = directory.path().join("calls.sqlite");
+        let mut state = AppState::new(config, None).unwrap();
+        Arc::get_mut(&mut state).unwrap().client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(host, address)
+            .build()
+            .unwrap();
+        let (_, key) = state
+            .clients
+            .create(douane::clients::ClientPatch {
+                name: Some("tests".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        state.accounts.import(account, None).await.unwrap();
+        state.refresh_models().await;
+        // Listing the models may have probed the endpoint.
+        seen.lock().unwrap().clear();
+        let (address, gateway) = serve(douane::router(state)).await;
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {key}").parse().unwrap());
+        headers.insert("x-claude-code-session-id", "conv-1".parse().unwrap());
+        Self {
+            seen,
+            url: format!("http://{address}"),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .default_headers(headers)
+                .build()
+                .unwrap(),
+            tasks: [upstream, gateway],
+            _directory: directory,
+        }
+    }
+
+    /// Sends one request and returns what the provider received for it.
+    async fn send(&self, path: &str, body: &Value) -> Sent {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.url))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {text}");
+        let mut seen = self.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        seen.pop().unwrap()
+    }
+}
+
+fn custom(dialect: &str, model: &str) -> Value {
+    json!({"type":"openai_compatible","route":"custom","api_key":"fixture","dialect":dialect,"models":[model]})
+}
+
+fn subscription(provider: &str, model: &str) -> Value {
+    json!({"type":provider,"access_token":"fixture","account_id":"fixture","models":[model]})
+}
+
+/// A Claude Code conversation; its second turn carries a reminder after the
+/// tool result, where Claude Code puts it.
+fn claude_code(model: &str, turn: usize) -> Value {
+    let mut messages = vec![json!({"role":"user","content":"read the file"})];
+    if turn > 1 {
+        messages.extend([
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{"path":"a.rs"}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"file content"}]}),
+            json!({"role":"system","content":REMINDER}),
+        ]);
+    }
+    json!({"model":model,"max_tokens":32,"system":[{"type":"text","text":RULES}],"messages":messages,
+        "tools":[{"name":"read","description":"Read","input_schema":{"type":"object"}}]})
+}
+
+fn starts_with(later: &Value, earlier: &Value) -> bool {
+    later
+        .as_array()
+        .unwrap()
+        .starts_with(earlier.as_array().unwrap())
+}
+
+#[tokio::test]
+async fn claude_code_on_a_claude_account_is_forwarded_as_sent() {
+    let route = Route::new(
+        subscription("claude", "claude-opus-5-6"),
+        "claude.example.test",
+    )
+    .await;
+    for turn in [1, 2] {
+        let mut body = claude_code("claude/claude-opus-5-6", turn);
+        let marker = json!({"type":"ephemeral","ttl":"1h"});
+        body["system"] = json!([
+            {"type":"text","text":format!("x-anthropic-billing-header: cc_version=2.1.0; cch={turn};")},
+            {"type":"text","text":RULES,"cache_control":marker}]);
+        body["tools"][0]["cache_control"] = marker;
+        let sent = route.send("/v1/messages", &body).await;
+        body["model"] = json!("claude-opus-5-6");
+        assert_eq!(sent.bytes, serde_json::to_vec(&body).unwrap());
+        assert!(!sent.headers.contains_key("x-opencode-session"));
+        assert!(
+            sent.headers["anthropic-beta"]
+                .to_str()
+                .unwrap()
+                .contains("claude-code-20250219")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_later_reminder_stays_in_its_place_in_responses() {
+    for (account, prefix, model) in [
+        (subscription("codex", "gpt-test"), "codex", "gpt-test"),
+        (
+            subscription("opencode_go", "muse-test"),
+            "opencode_go",
+            "muse-test",
+        ),
+        (custom("responses", "gpt-test"), "custom", "gpt-test"),
+        (custom("responses", "other"), "custom", "other"),
+    ] {
+        let route = Route::new(account, "responses.example.test").await;
+        let model_id = format!("{prefix}/{model}");
+        let first = route
+            .send("/v1/messages", &claude_code(&model_id, 1))
+            .await
+            .body;
+        let second = route
+            .send("/v1/messages", &claude_code(&model_id, 2))
+            .await
+            .body;
+        assert_eq!(first["instructions"], second["instructions"], "{model_id}");
+        assert!(starts_with(&second["input"], &first["input"]), "{second}");
+        let developer = |text: &str| {
+            json!({"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":text}]})
+        };
+        assert_eq!(
+            second["input"].as_array().unwrap().last(),
+            Some(&developer(REMINDER)),
+            "{model_id}"
+        );
+        // Newer GPT models never cache `instructions`: the rules open the
+        // input there. Others keep them where they already were.
+        if model.starts_with("gpt-") {
+            assert_eq!(first["instructions"], "");
+            assert_eq!(first["input"][0], developer(RULES));
+        } else {
+            assert_eq!(first["instructions"], RULES);
+            assert_eq!(first["input"][0]["role"], "user");
+        }
+    }
+}
+
+#[test]
+fn a_later_reminder_stays_in_its_place_in_messages_and_gemini() {
+    let turn = |turn| {
+        translate::request(
+            &claude_code("fixture", turn),
+            Dialect::Messages,
+            Dialect::Chat,
+        )
+        .unwrap()
+    };
+    let marked = format!("<system-reminder>\n{REMINDER}\n</system-reminder>");
+
+    let [first, second] =
+        [1, 2].map(|n| translate::request(&turn(n), Dialect::Chat, Dialect::Messages).unwrap());
+    assert_eq!(first["system"], RULES);
+    assert_eq!(first["system"], second["system"]);
+    assert!(starts_with(&second["messages"], &first["messages"]));
+    let last = second["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"][0]["type"], "tool_result");
+    assert_eq!(last["content"][1], json!({"type":"text","text":marked}));
+
+    let [first, second] =
+        [1, 2].map(|n| translate::request(&turn(n), Dialect::Chat, Dialect::Gemini).unwrap());
+    assert_eq!(first["systemInstruction"]["parts"][0]["text"], RULES);
+    assert_eq!(first["systemInstruction"], second["systemInstruction"]);
+    assert!(starts_with(&second["contents"], &first["contents"]));
+    assert_eq!(
+        second["contents"].as_array().unwrap().last(),
+        Some(&json!({"role":"user","parts":[{"text":marked}]}))
+    );
+}
+
+#[test]
+fn a_reminder_among_parallel_tool_results_comes_after_them() {
+    let call =
+        |id: &str| json!({"id":id,"type":"function","function":{"name":"read","arguments":"{}"}});
+    let body = json!({"model":"fixture","messages":[
+        {"role":"user","content":"read both"},
+        {"role":"assistant","content":null,"tool_calls":[call("t1"),call("t2")]},
+        {"role":"tool","tool_call_id":"t1","content":"one"},
+        {"role":"system","content":REMINDER},
+        {"role":"tool","tool_call_id":"t2","content":"two"}]});
+    let sent = translate::request(&body, Dialect::Chat, Dialect::Messages).unwrap();
+    // The Messages API refuses a tool result that follows other content.
+    let kinds: Vec<&Value> = sent["messages"][2]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| &block["type"])
+        .collect();
+    assert_eq!(kinds, ["tool_result", "tool_result", "text"]);
+}
