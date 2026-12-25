@@ -357,12 +357,6 @@ async fn success(
 ) -> Response {
     let RelayRequest { model, session, .. } = request;
     let (from, stream) = (request.from, request.stream);
-    let UpstreamRequest {
-        to,
-        custom,
-        mistral_chat,
-        ..
-    } = upstream;
     if let Some(key) = session {
         state
             .affinity
@@ -370,6 +364,13 @@ async fn success(
             .unwrap_or_else(|e| e.into_inner())
             .bind(account.pool(), key, &account.id);
     }
+    keepalive::accepted(state, request, &upstream, &account, &call);
+    let UpstreamRequest {
+        to,
+        custom,
+        mistral_chat,
+        ..
+    } = upstream;
     let result = match body {
         SuccessBody::Stream(upstream) if stream => {
             let mut streamed = stream_response(

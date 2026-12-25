@@ -21,8 +21,17 @@ impl AppState {
         session: Option<&str>,
         client: Option<&crate::clients::Client>,
     ) -> Result<(String, Vec<AccountCredential>), String> {
-        self.candidates_with_owner(requested, provider_hint, session, client, None, false, true)
-            .await
+        self.candidates_with_owner(
+            requested,
+            provider_hint,
+            session,
+            client,
+            None,
+            None,
+            false,
+            true,
+        )
+        .await
     }
 
     /// The candidates for a request, `gemini` when it came through the Gemini
@@ -38,6 +47,7 @@ impl AppState {
         provider_hint: Option<&str>,
         session: Option<&str>,
         client: Option<&crate::clients::Client>,
+        cache_holder: Option<&str>,
         owner: Option<&str>,
         gemini: bool,
         advance_rotation: bool,
@@ -48,6 +58,7 @@ impl AppState {
                 provider_hint,
                 session,
                 client,
+                cache_holder,
                 owner,
                 gemini,
                 advance_rotation,
@@ -66,6 +77,7 @@ impl AppState {
         provider_hint: Option<&str>,
         session: Option<&str>,
         client: Option<&crate::clients::Client>,
+        cache_holder: Option<&str>,
         owner: Option<&str>,
         gemini: bool,
         advance_rotation: bool,
@@ -102,6 +114,7 @@ impl AppState {
                 provider,
                 pool,
                 session,
+                cache_holder,
                 &config.settings,
                 eligible,
                 request.now.unix_timestamp(),
@@ -220,6 +233,7 @@ impl AppState {
         provider: SubscriptionProvider,
         pool: &str,
         session: Option<&str>,
+        cache_holder: Option<&str>,
         settings: &crate::settings::Settings,
         eligible: Vec<(AccountCredential, Candidate)>,
         now: i64,
@@ -241,11 +255,21 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(pool, key)
         });
-        let pinned = pinned.filter(|id| {
+        let serves = |id: &str| {
             candidates.iter().any(|c| {
-                &c.id == id && (!c.credits_only || candidates.iter().all(|c| c.credits_only))
-            }) && Scheduler::pin_holds(strategy, &candidates, id, now)
-        });
+                c.id == id && (!c.credits_only || candidates.iter().all(|c| c.credits_only))
+            })
+        };
+        let closing = settings.free_before_reset_seconds();
+        let pinned = cache_holder
+            .filter(|id| {
+                serves(id) && Scheduler::cache_holds(strategy, &candidates, id, now, closing)
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                pinned
+                    .filter(|id| serves(id) && Scheduler::pin_holds(strategy, &candidates, id, now))
+            });
         let mut sorted = self
             .scheduler
             .lock()
@@ -376,6 +400,7 @@ impl AppState {
                 Some(provider.as_str()),
                 session,
                 client,
+                None,
                 None,
                 false,
                 false,
@@ -738,6 +763,7 @@ impl Eligibility<'_> {
                 q.weekly_remaining_percent()
                     .or_else(|| q.remaining_percent())
             }),
+            lowest_percent: quota.and_then(|q| q.remaining_percent()),
             weekly_reset: quota
                 .and_then(|q| q.weekly_reset())
                 .and_then(crate::subscriptions::parse_timestamp)

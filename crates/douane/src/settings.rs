@@ -73,6 +73,11 @@ pub struct Settings {
     /// Other Claude models go first to the accounts whose Fable week is used
     /// up, so the accounts that still have Fable keep their week for it.
     pub keep_fable: bool,
+    /// Ask Claude for its five-minute prompt cache where the client asks for
+    /// the one-hour one, which costs more to write, and read the cache again
+    /// in the pauses of a conversation so it outlives them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub claude_short_cache: bool,
     /// How `/v1/quotas` presents each provider's accounts. Absent means per account.
     pub quota_display: BTreeMap<String, QuotaDisplay>,
     /// Which windows `/v1/quotas` shows for each provider, and the one shown first.
@@ -159,6 +164,7 @@ impl Default for Settings {
             provider_strategies: BTreeMap::new(),
             account_order: BTreeMap::new(),
             keep_fable: false,
+            claude_short_cache: false,
             quota_refresh_seconds: 300,
             request_timeout_seconds: 180,
             default_provider: None,

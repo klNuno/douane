@@ -20,6 +20,8 @@ pub enum Strategy {
 pub struct Candidate {
     pub id: String,
     pub remaining_percent: Option<f64>,
+    /// What the fullest window leaves, the five-hour one included.
+    pub lowest_percent: Option<f64>,
     pub weekly_reset: Option<i64>,
     /// Subscription windows are empty but the provider bills usage credits.
     pub credits_only: bool,
@@ -35,6 +37,10 @@ pub struct Scheduler {
     positions: HashMap<String, usize>,
     credits: HashMap<(String, String), f64>,
 }
+
+/// Less than this left on an account about to reset does not pay for writing
+/// the running conversations again.
+const WORTH_MOVING_PERCENT: f64 = 5.0;
 
 fn reset_rank(account: &Candidate, now: i64) -> i64 {
     account
@@ -78,6 +84,34 @@ impl Scheduler {
                 }
                 _ => false,
             }
+    }
+
+    /// Whether a conversation stays with the account that holds its prompt
+    /// cache: elsewhere its whole context is written again. Only a leading
+    /// account that resets within `closing` seconds is worth that, for what it
+    /// would otherwise lose, and only under the strategies that take running
+    /// conversations back.
+    pub fn cache_holds(
+        strategy: Strategy,
+        candidates: &[Candidate],
+        holder: &str,
+        now: i64,
+        closing: i64,
+    ) -> bool {
+        if !matches!(strategy, Strategy::ResetFirst | Strategy::Manual) {
+            return true;
+        }
+        let order = Self::default().order("", strategy, candidates, now);
+        let find = |id: &str| candidates.iter().find(|c| c.id == id);
+        let Some(top) = order.first().and_then(|id| find(id)) else {
+            return true;
+        };
+        let reset = reset_rank(top, now);
+        reset > now.saturating_add(closing)
+            || top
+                .lowest_percent
+                .is_some_and(|left| left < WORTH_MOVING_PERCENT)
+            || find(holder).is_some_and(|holder| reset_rank(holder, now) <= reset)
     }
 
     pub fn order(
@@ -200,6 +234,7 @@ mod tests {
         Candidate {
             id: id.into(),
             remaining_percent: remaining,
+            lowest_percent: remaining,
             weekly_reset: reset,
             credits_only: false,
             rank: None,
@@ -229,6 +264,30 @@ mod tests {
         );
         assert!(Scheduler::pin_holds(Strategy::Manual, &a, "c", 0));
         assert!(!Scheduler::pin_holds(Strategy::Manual, &a, "b", 0));
+    }
+    #[test]
+    fn a_cache_is_left_only_for_quota_a_reset_would_lose() {
+        let holds = |strategy, leader| {
+            let holder = account("holder", Some(50.0), Some(900));
+            Scheduler::cache_holds(strategy, &[holder, leader], "holder", 0, 100)
+        };
+        let closing = || account("leader", Some(50.0), Some(90));
+        assert!(!holds(Strategy::ResetFirst, closing()));
+        assert!(holds(
+            Strategy::ResetFirst,
+            account("leader", Some(50.0), Some(110))
+        ));
+        let resting = Candidate {
+            lowest_percent: Some(1.0),
+            ..closing()
+        };
+        assert!(
+            holds(Strategy::ResetFirst, resting),
+            "its five hours are spent"
+        );
+        for strategy in [Strategy::Smart, Strategy::FillFirst, Strategy::RoundRobin] {
+            assert!(holds(strategy, closing()), "{strategy:?}");
+        }
     }
     #[test]
     fn preferred_accounts_lead_every_strategy_and_release_other_pins() {

@@ -287,14 +287,18 @@ Pick a strategy in **Settings**, globally or per provider. It applies to new con
 | Strategy | Behaviour |
 | --- | --- |
 | `smart` (default) | Sends 90 % of new conversations to the account whose weekly reset comes within 48 hours, until it is exhausted; otherwise weighs remaining quota against time left, with 20 % plain rotation |
-| `reset-first` | Uses the account with the nearest weekly reset, and moves running conversations back to it as soon as it is eligible again |
+| `reset-first` | Uses the account with the nearest weekly reset, and moves running conversations back to it once their prompt cache has expired |
 | `fill-first` | Uses the first eligible account until it becomes unavailable |
-| `manual` | Uses the accounts in the order set in **Settings > Consumption order** (`account_order`, account ids per provider; accounts left out follow), and moves running conversations back to the first one as soon as it is eligible again |
+| `manual` | Uses the accounts in the order set in **Settings > Consumption order** (`account_order`, account ids per provider; accounts left out follow), and moves running conversations back to the first one once their prompt cache has expired |
 | `round-robin` | Rotates through eligible accounts |
 
-**Keep Fable** (`keep_fable`, off by default) works with every strategy: Claude models other than Fable go first to the accounts whose Fable week is used up, for the whole account or for the calling client's share, so the accounts that still have Fable keep their week for it. A running conversation moves to such an account when one becomes eligible.
+**Keep Fable** (`keep_fable`, off by default) works with every strategy: Claude models other than Fable go first to the accounts whose Fable week is used up, for the whole account or for the calling client's share, so the accounts that still have Fable keep their week for it. A running conversation moves to such an account once its prompt cache has expired.
 
-A conversation stays on its account while that account is eligible. douane recognises Codex, Claude and OpenCode session ids, `session_id` headers and `prompt_cache_key`, and keeps Claude cache controls untouched. A custom client should send one stable id per conversation. The affinity table holds 10,000 conversations for 24 hours of inactivity, in memory.
+A conversation stays on its account while that account is eligible. douane recognises Codex, Claude and OpenCode session ids, `session_id` headers and `prompt_cache_key`, and keeps Claude cache controls untouched unless `claude_short_cache` is on. A custom client should send one stable id per conversation. The affinity table holds 10,000 conversations for 24 hours of inactivity, in memory.
+
+Claude caches a prompt per account, so a conversation that changes account pays to write its whole context again. While that cache is alive (an hour or five minutes after the last request, as the client asked), the conversation and its copies stay on the account that holds it, whatever the strategy and `keep_fable` say. It moves when that account can no longer serve it, after a compaction, or, with `reset-first` and `manual`, when the account they prefer has 5 % or more left in every window within `free_before_reset_hours` of its weekly reset.
+
+**Short cache** (`claude_short_cache = true` under `[settings]`, off by default) asks Claude for its five-minute cache where the client asks for the one-hour one, which costs 60 % more to write. douane then sends the last request again with no answer asked, every four and a half minutes and at most three times after an answer or six times during a tool call, counted from the start of the request, so that the cache outlives ordinary pauses. It does so only while the account could serve that client's next request. These requests appear in the call log with no output, and one that Claude refuses counts as an error. Their bodies stay in memory, 256 MB at most.
 
 When an account is refused, it rests until the provider's own reset (its `retry-after`, Claude's rejected window, Codex's exhausted window), then returns. When a later quota read shows the exhausted Claude or Codex window back at 100 %, the account returns at once, even before that deadline. Accounts whose subscription quota is gone but which still hold usable credits stay available behind accounts with quota left.
 
