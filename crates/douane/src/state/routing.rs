@@ -342,6 +342,7 @@ impl AppState {
                     session,
                     client,
                     None,
+                    None,
                     false,
                     advance_rotation && ready.is_empty(),
                 )
