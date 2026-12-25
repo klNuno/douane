@@ -61,7 +61,6 @@ pub async fn serve(
         result = &mut server => Some(result),
         _ = on_signal => None,
     };
-    state.drain();
     let grace = Duration::from_secs(state.config.read().await.server.shutdown_grace_seconds);
     let in_flight = || state.ledger.in_flight.load(Ordering::Relaxed);
     tracing::info!(

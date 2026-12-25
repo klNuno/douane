@@ -51,9 +51,6 @@ pub struct AppState {
     pub scheduler: Mutex<Scheduler>,
     pub affinity: Mutex<crate::affinity::Affinity>,
     pub(crate) prompt_cache: Mutex<crate::prompt_cache::PromptCache>,
-    /// Milliseconds without a request before a five-minute prompt cache is
-    /// read again. Tests shorten it.
-    pub prompt_refresh_ms: std::sync::atomic::AtomicU64,
     /// The account that signed each Gemini thought signature douane relayed.
     pub(crate) signatures: std::sync::RwLock<crate::gemini_signatures::Signatures>,
     pub management_token: Option<String>,
@@ -83,8 +80,6 @@ pub struct AppState {
     /// True once a stopping douane's grace period is over: the requests,
     /// streams and sockets still running end, see [`AppState::stopped`].
     stop: tokio::sync::watch::Sender<bool>,
-    /// True as soon as douane is asked to stop, see [`AppState::draining`].
-    drain: tokio::sync::watch::Sender<bool>,
     /// A native socket holds a reader from admission until the ledger tracks
     /// its call. The HTTP bridge holds one through the last downstream frame.
     pub(crate) socket_turns: RwLock<()>,
@@ -156,9 +151,6 @@ impl AppState {
             scheduler: Mutex::new(Scheduler::default()),
             affinity: Mutex::new(crate::affinity::Affinity::default()),
             prompt_cache: Mutex::new(Default::default()),
-            prompt_refresh_ms: std::sync::atomic::AtomicU64::new(
-                crate::prompt_cache::REFRESH_AFTER.as_millis() as u64,
-            ),
             signatures: std::sync::RwLock::new(Default::default()),
             management_token,
             config_write: tokio::sync::Mutex::new(()),
@@ -171,7 +163,6 @@ impl AppState {
             codex_client_version: Mutex::new(models::CodexVersion::FLOOR),
             codex_version_raise: tokio::sync::Mutex::new(()),
             stop: tokio::sync::watch::Sender::new(false),
-            drain: tokio::sync::watch::Sender::new(false),
             socket_turns: RwLock::new(()),
         }))
     }
@@ -183,17 +174,6 @@ impl AppState {
             .stopping
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.stop.send_replace(true);
-    }
-
-    /// Ends what no client waits for, so that shutdown waits only for answers.
-    pub fn drain(&self) {
-        self.drain.send_replace(true);
-    }
-
-    /// Resolves once [`AppState::drain`] was called.
-    pub async fn draining(&self) {
-        let mut drain = self.drain.subscribe();
-        let _ = drain.wait_for(|draining| *draining).await;
     }
 
     /// Resolves once [`AppState::stop`] was called.

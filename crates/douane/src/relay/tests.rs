@@ -211,3 +211,198 @@ async fn codex_probe_preserves_the_first_idle_timeout() {
     assert!(refusal.is_none());
     assert!(matches!(body.next().now_or_never(), Some(Some(Err(_)))));
 }
+
+/// A conversation stays where its prompt cache is.
+mod warm {
+    use super::*;
+    use crate::{scheduler::Strategy, settings::Config, subscriptions::QuotaSnapshot};
+    use std::sync::Mutex;
+    use time::OffsetDateTime;
+
+    #[derive(Default)]
+    struct Claude {
+        /// Token and body of every request received.
+        received: Mutex<Vec<(String, Value)>>,
+    }
+
+    struct Gateway {
+        state: Arc<AppState>,
+        claude: Arc<Claude>,
+        accounts: Vec<String>,
+        key: String,
+        _directory: tempfile::TempDir,
+    }
+
+    async fn answer(
+        State(claude): State<Arc<Claude>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let token = headers["authorization"].to_str().unwrap().to_owned();
+        claude.received.lock().unwrap().push((token, body));
+        Json(json!({
+            "type":"message","role":"assistant","content":[],
+            "stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":0},
+        }))
+    }
+
+    /// Two Claude accounts whose weeks end after `resets`, in hours.
+    async fn gateway(resets: [i64; 2]) -> Gateway {
+        let claude = Arc::new(Claude::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new()
+            .route("/v1/messages", axum::routing::post(answer))
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async { Json(json!({"data":[{"id":"claude-opus-5-6"}]})) }),
+            )
+            .with_state(claude.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("auth");
+        config.server.database = directory.path().join("requests.sqlite");
+        config.settings.strategy = Strategy::ResetFirst;
+        let state = AppState::new(config, None).unwrap();
+        let (_, key) = state
+            .clients
+            .create(crate::clients::ClientPatch {
+                name: Some("tests".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut accounts = vec![];
+        for (name, hours) in ["soon", "later"].into_iter().zip(resets) {
+            let account = state
+                .accounts
+                .import(
+                    json!({"type":"claude","access_token":name,"account_id":name,"base_url":url,
+                        "models":["claude-opus-5-6"]}),
+                    None,
+                )
+                .await
+                .unwrap();
+            week(&state, &account.id, hours, 50.0).await;
+            accounts.push(account.id);
+        }
+        state.refresh_models().await;
+        Gateway {
+            state,
+            claude,
+            accounts,
+            key,
+            _directory: directory,
+        }
+    }
+
+    async fn week(state: &AppState, account: &str, hours: i64, left: f64) {
+        let reset = OffsetDateTime::now_utc() + time::Duration::hours(hours);
+        let reset = reset
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let quota: QuotaSnapshot = serde_json::from_value(json!({
+            "account_id":account,"provider":"claude","updated_at":crate::subscriptions::now(),
+            "windows":[{"id":"seven-day","label":"Week","remaining_percent":left,"reset_at":reset,
+                "used":null,"limit":null}],
+        }))
+        .unwrap();
+        state.quotas.insert_for_test(quota).await;
+    }
+
+    fn turn(first: &str, messages: usize, ttl: &str) -> Value {
+        let marker = json!({"type":"ephemeral","ttl":ttl});
+        let mut turns = vec![json!({"role":"user","content":[{"type":"text","text":first}]})];
+        turns.resize(messages, json!({"role":"assistant","content":"x"}));
+        turns.push(json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"r","cache_control":marker}]},
+            {"type":"text","text":"go on","cache_control":marker},
+        ]}));
+        json!({
+            "model":"claude-opus-5-6","max_tokens":100,"messages":turns,
+            "thinking":{"type":"adaptive"},
+            "system":[{"type":"text","text":"rules","cache_control":marker}],
+            "tools":[{"name":"t","input_schema":{},"cache_control":marker}],
+        })
+    }
+
+    impl Gateway {
+        async fn send(&self, session: &str, body: &Value) {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {}", self.key).parse().unwrap(),
+            );
+            if !session.is_empty() {
+                headers.insert("x-claude-code-session-id", session.parse().unwrap());
+            }
+            let answer = forward(
+                State(self.state.clone()),
+                OriginalUri("/v1/messages".parse().unwrap()),
+                headers,
+                serde_json::to_vec(body).unwrap().into(),
+            )
+            .await;
+            assert_eq!(answer.status(), StatusCode::OK);
+        }
+        /// The account that served the last request.
+        fn last(&self) -> String {
+            let received = self.claude.received.lock().unwrap();
+            received.last().unwrap().0.replace("Bearer ", "")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_conversation_stays_on_its_account_until_the_leader_is_about_to_reset() {
+        let gateway = gateway([48, 96]).await;
+        let (soon, later) = (&gateway.accounts[0], &gateway.accounts[1]);
+        week(&gateway.state, soon, 48, 0.0).await;
+        gateway.send("one", &turn("hello", 1, "1h")).await;
+        assert_eq!(gateway.last(), "later", "the first account is empty");
+
+        // Quota returns on the account reset-first prefers.
+        week(&gateway.state, soon, 48, 50.0).await;
+        gateway.send("one", &turn("hello", 3, "1h")).await;
+        assert_eq!(gateway.last(), "later", "its context is cached there");
+        gateway.send("copy", &turn("hello", 3, "1h")).await;
+        assert_eq!(gateway.last(), "later", "so is the copy's");
+        gateway.send("two", &turn("other", 1, "1h")).await;
+        assert_eq!(gateway.last(), "soon", "a new conversation has no cache");
+
+        // A compaction starts over in the same session, and a subagent there
+        // does not take the conversation along.
+        gateway.send("one", &turn("summary", 1, "1h")).await;
+        assert_eq!(gateway.last(), "soon");
+        gateway.send("one", &turn("hello", 5, "1h")).await;
+        assert_eq!(gateway.last(), "later");
+
+        // What is left on the leader is lost in five hours, unless it is crumbs.
+        week(&gateway.state, soon, 5, 2.0).await;
+        gateway.send("one", &turn("hello", 7, "1h")).await;
+        assert_eq!(gateway.last(), "later");
+        week(&gateway.state, soon, 5, 50.0).await;
+        gateway.send("one", &turn("hello", 9, "1h")).await;
+        assert_eq!(gateway.last(), "soon");
+
+        // An empty holder never keeps anyone.
+        week(&gateway.state, soon, 48, 0.0).await;
+        week(&gateway.state, later, 96, 50.0).await;
+        gateway.send("one", &turn("hello", 11, "1h")).await;
+        assert_eq!(gateway.last(), "later");
+    }
+
+    #[tokio::test]
+    async fn a_conversation_without_a_cache_follows_the_strategy() {
+        let gateway = gateway([48, 96]).await;
+        week(&gateway.state, &gateway.accounts[0], 48, 0.0).await;
+        let mut body = turn("hello", 1, "1h");
+        body["system"] = json!("rules");
+        body["tools"] = json!([]);
+        body["messages"] = json!([{"role":"user","content":"hello"}]);
+        gateway.send("one", &body).await;
+        assert_eq!(gateway.last(), "later");
+        week(&gateway.state, &gateway.accounts[0], 48, 50.0).await;
+        gateway.send("one", &body).await;
+        assert_eq!(gateway.last(), "soon");
+    }
+}

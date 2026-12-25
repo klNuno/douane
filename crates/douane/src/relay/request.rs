@@ -725,8 +725,6 @@ pub(super) struct UpstreamRequest {
     pub bytes: Bytes,
     /// How long Claude keeps this prompt cached, when it does.
     pub cached_for: Option<Duration>,
-    /// The client asked for longer than that.
-    pub shortened: bool,
 }
 
 impl RelayRequest {
@@ -1182,14 +1180,9 @@ impl RelayRequest {
                 );
             }
         }
-        let (mut cached_for, mut shortened) = (None, false);
-        if account.provider == SubscriptionProvider::Claude && native {
-            // Without a prefix nothing would read the short cache again.
-            shortened = self.prefix.is_some()
-                && state.config.read().await.settings.claude_short_cache
-                && crate::prompt_cache::shorten(&mut translated);
-            cached_for = crate::prompt_cache::lifetime(&mut translated);
-        }
+        let cached_for = (account.provider == SubscriptionProvider::Claude && native)
+            .then(|| crate::prompt_cache::lifetime(&translated))
+            .flatten();
         let bytes = match serde_json::to_vec(&translated) {
             Ok(v) => Bytes::from(v),
             Err(_) => return Err(error(StatusCode::BAD_REQUEST, "cannot serialize request")),
@@ -1209,7 +1202,6 @@ impl RelayRequest {
             request_headers,
             bytes,
             cached_for,
-            shortened,
         })
     }
 }

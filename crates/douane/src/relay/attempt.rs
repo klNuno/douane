@@ -364,7 +364,13 @@ async fn success(
             .unwrap_or_else(|e| e.into_inner())
             .bind(account.pool(), key, &account.id);
     }
-    keepalive::accepted(state, request, &upstream, &account, &call);
+    if let (Some(prefix), Some(lifetime)) = (&request.prefix, upstream.cached_for) {
+        state
+            .prompt_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accepted(prefix, &account.id, call.start, lifetime);
+    }
     let UpstreamRequest {
         to,
         custom,
