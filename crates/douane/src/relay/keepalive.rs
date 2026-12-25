@@ -403,6 +403,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_side_request_leaves_the_conversation_its_refreshes() {
+        let gateway = gateway([48, 96]).await;
+        gateway.short().await;
+        gateway
+            .state
+            .prompt_refresh_ms
+            .store(300, Ordering::Relaxed);
+        gateway.send("one", &turn("hello", 3, "1h")).await;
+        // Claude Code asks for a suggestion as soon as an answer ends, and
+        // for five minutes only.
+        gateway.send("one", &turn("hello", 5, "5m")).await;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if gateway.count() == 5 {
+                break;
+            }
+        }
+        let received = gateway.claude.received.lock().unwrap();
+        let of = |size| {
+            received
+                .iter()
+                .filter(|(_, body)| body["messages"].as_array().unwrap().len() == size)
+                .count()
+        };
+        assert_eq!((of(4), of(6)), (4, 1), "three refreshes of the first");
+    }
+
+    #[tokio::test]
     async fn refreshes_stop_when_they_cannot_help() {
         let gateway = gateway([48, 96]).await;
         gateway.short().await;

@@ -143,6 +143,8 @@ impl PromptCache {
     }
 
     /// Records an accepted request. Returns its turn when `replay` is kept.
+    /// One without a replay, such as the suggestion Claude Code asks for after
+    /// each answer, leaves the conversation its refreshes.
     pub fn accepted(
         &mut self,
         prefix: &Prefix,
@@ -159,7 +161,10 @@ impl PromptCache {
                 return None;
             }
         }
-        self.prefixes.remove(prefix);
+        let earlier = self
+            .prefixes
+            .remove(prefix)
+            .filter(|held| held.account == account);
         let replay = replay
             .filter(|replay| {
                 let used: usize = self
@@ -171,6 +176,18 @@ impl PromptCache {
                 used + replay.body.len() <= REPLAY_MEMORY
             })
             .map(Arc::new);
+        let mut warm_until = started + lifetime;
+        if let Some(earlier) = earlier {
+            warm_until = warm_until.max(earlier.warm_until);
+            if replay.is_none() {
+                let held = Held {
+                    warm_until,
+                    ..earlier
+                };
+                self.prefixes.insert(prefix.clone(), held);
+                return None;
+            }
+        }
         self.turns += 1;
         let turn = self.turns;
         let kept = replay.is_some();
@@ -178,7 +195,7 @@ impl PromptCache {
             prefix.clone(),
             Held {
                 account: account.into(),
-                warm_until: started + lifetime,
+                warm_until,
                 turn,
                 tool,
                 replay,
@@ -313,6 +330,23 @@ mod tests {
         );
         assert_eq!(lifetime(&mut marked(hour, five)), Some(FIVE_MINUTES));
         assert_eq!(lifetime(&mut marked(Value::Null, Value::Null)), None);
+    }
+
+    #[test]
+    fn a_side_request_does_not_shorten_an_hour() {
+        let prefix = Prefix {
+            session: "one".into(),
+            opening: "hello".into(),
+        };
+        let mut cache = PromptCache::default();
+        let long_ago = Instant::now() - FIVE_MINUTES * 2;
+        for (account, lifetime) in [("a", HOUR), ("a", FIVE_MINUTES)] {
+            cache.accepted(&prefix, account, long_ago, lifetime, Arc::default(), None);
+        }
+        assert_eq!(cache.holder(&prefix).as_deref(), Some("a"));
+        // Another account starts from nothing.
+        cache.accepted(&prefix, "b", long_ago, FIVE_MINUTES, Arc::default(), None);
+        assert_eq!(cache.holder(&prefix), None);
     }
 
     #[test]
