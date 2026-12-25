@@ -471,19 +471,4 @@ mod tests {
             gateway.settles_at(1).await;
         }
     }
-
-    #[tokio::test]
-    async fn a_new_request_replaces_the_refreshes_of_the_last_one() {
-        let gateway = gateway([48, 96]).await;
-        gateway.short().await;
-        gateway.send("one", &turn("hello", 3, "1h")).await;
-        gateway.send("one", &turn("hello", 5, "1h")).await;
-        gateway.settles_at(5).await;
-        let received = gateway.claude.received.lock().unwrap();
-        assert!(
-            received[2..]
-                .iter()
-                .all(|(_, body)| body["messages"].as_array().unwrap().len() == 6)
-        );
-    }
 }

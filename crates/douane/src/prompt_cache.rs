@@ -314,4 +314,35 @@ mod tests {
         assert_eq!(lifetime(&mut marked(hour, five)), Some(FIVE_MINUTES));
         assert_eq!(lifetime(&mut marked(Value::Null, Value::Null)), None);
     }
+
+    #[test]
+    fn a_new_request_replaces_the_refreshes_of_the_last_one() {
+        let prefix = Prefix {
+            session: "one".into(),
+            opening: "hello".into(),
+        };
+        let mut cache = PromptCache::default();
+        let accepted = |cache: &mut PromptCache, size: usize| {
+            let body = Bytes::from(vec![b' '; size]);
+            let replay = Replay::new("", HeaderMap::new(), "", None, "a", &body);
+            cache
+                .accepted(
+                    &prefix,
+                    "a",
+                    Instant::now(),
+                    FIVE_MINUTES,
+                    Arc::default(),
+                    replay,
+                )
+                .unwrap()
+        };
+        let first = accepted(&mut cache, SMALLEST_REPLAY);
+        assert!(cache.due(&prefix, first, 0).is_some());
+        let second = accepted(&mut cache, SMALLEST_REPLAY + 1);
+        assert!(cache.due(&prefix, first, 0).is_none());
+        // A refresh of the first, still on its way, changes nothing either.
+        cache.refreshed(&prefix, first, None);
+        let due = cache.due(&prefix, second, 0).unwrap();
+        assert_eq!(due.body.len(), SMALLEST_REPLAY + 1);
+    }
 }
