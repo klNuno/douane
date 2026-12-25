@@ -25,9 +25,9 @@ pub(crate) fn accepted(account: &AccountCredential, url: &str) -> bool {
 
 /// Marks `request`, translated from `client`. The client's own markers come
 /// first: translation drops those of its tools and system prompt, so they are
-/// put back. Douane marks the last message, and the tools and the system
-/// prompt only when the client marked nothing: its five-minute marker may not
-/// come before a one-hour one.
+/// put back. Douane marks the last message, and the tools, the system prompt
+/// and the turn before only when the client marked nothing: its five-minute
+/// marker may not come before a one-hour one.
 pub(crate) fn apply(request: &mut Value, client: &Value, from: Dialect) {
     if from == Dialect::Chat {
         restore(request, client);
@@ -46,22 +46,36 @@ pub(crate) fn apply(request: &mut Value, client: &Value, from: Dialect) {
             mark(&mut request["system"][0]);
         }
     }
-    if marked < LIMIT
-        && let Some(block) = request
-            .get_mut("messages")
-            .and_then(Value::as_array_mut)
-            .and_then(|messages| messages.last_mut())
-            .and_then(|message| message.get_mut("content")?.as_array_mut())
-            .and_then(|blocks| blocks.last_mut())
-            .filter(|block| block.get("cache_control").is_none())
-    {
-        mark(block);
+    let turns = request.get_mut("messages").and_then(Value::as_array_mut);
+    if let Some((last, before)) = turns.and_then(|messages| messages.split_last_mut()) {
+        // Anthropic looks for an earlier entry over 20 blocks only: a turn with
+        // many parallel calls passes that. It also misses when the end of the
+        // last message changes. The end of the user turn before is then found.
+        if marked == 0
+            && let Some(turn) = before.iter_mut().rev().find(|m| m["role"] == "user")
+        {
+            mark_end(turn);
+        }
+        if marked < LIMIT {
+            mark_end(last);
+        }
     }
     // The last markers cover the longest prefixes.
     let mut all = markers(request);
     let excess = all.len().saturating_sub(LIMIT);
     for block in all.drain(..excess) {
         block.as_object_mut().map(|b| b.remove("cache_control"));
+    }
+}
+
+fn mark_end(message: &mut Value) {
+    if let Some(block) = message
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.last_mut())
+        .filter(|block| block.get("cache_control").is_none())
+    {
+        mark(block);
     }
 }
 

@@ -40,13 +40,7 @@ fn takes_cache_key(account: &AccountCredential, url: &str) -> bool {
         SubscriptionProvider::OpenaiCompatible => reqwest::Url::parse(url).is_ok_and(|url| {
             matches!(
                 url.host_str(),
-                Some(
-                    "api.openai.com"
-                        | "api.mistral.ai"
-                        | "openrouter.ai"
-                        | "api.x.ai"
-                        | "api.grok.com"
-                )
+                Some("api.openai.com" | "api.mistral.ai" | "openrouter.ai" | "api.x.ai")
             )
         }),
         _ => false,
@@ -250,6 +244,12 @@ pub(super) fn copilot_wire(client: Dialect, endpoints: &[String]) -> Dialect {
 /// results and other follow-ups are the agent's own and say so. A system
 /// message that translation left in place starts no turn: what precedes it does.
 pub(crate) fn copilot_initiator(body: &Value, wire: Dialect, native: bool) -> &'static str {
+    let late = |item: &Value| {
+        matches!(item["role"].as_str(), Some("system" | "developer"))
+            || item["content"].as_array().is_some_and(|parts| {
+                !parts.is_empty() && parts.iter().all(translate::is_late_system)
+            })
+    };
     let user_turn = match wire {
         Dialect::Messages => body["messages"]
             .as_array()
@@ -268,17 +268,12 @@ pub(crate) fn copilot_initiator(body: &Value, wire: Dialect, native: bool) -> &'
             body["input"].is_string()
                 || body["input"]
                     .as_array()
-                    .and_then(|items| {
-                        items
-                            .iter()
-                            .rev()
-                            .find(|item| native || item["role"] != "developer")
-                    })
+                    .and_then(|items| items.iter().rev().find(|item| native || !late(item)))
                     .is_some_and(|last| last["role"] == "user")
         }
         _ => body["messages"]
             .as_array()
-            .and_then(|messages| messages.last())
+            .and_then(|items| items.iter().rev().find(|item| native || !late(item)))
             .is_some_and(|last| last["role"] == "user"),
     };
     if user_turn { "user" } else { "agent" }

@@ -104,7 +104,7 @@ fn text(content: &Value) -> String {
         .unwrap_or_default()
 }
 
-const LATE_SYSTEM: &str = "<system-reminder>\n";
+const LATE_SYSTEM: (&str, &str) = ("<system-reminder>\n", "\n</system-reminder>");
 
 /// A system message met once the conversation has started. Joined to the
 /// opening ones, it would rewrite the start of every later request, the part a
@@ -112,13 +112,14 @@ const LATE_SYSTEM: &str = "<system-reminder>\n";
 /// formats that have no role for it there.
 fn late_system(content: &Value) -> Option<String> {
     let text = text(content);
-    (!text.is_empty()).then(|| format!("{LATE_SYSTEM}{text}\n</system-reminder>"))
+    let (open, close) = LATE_SYSTEM;
+    (!text.is_empty()).then(|| format!("{open}{text}{close}"))
 }
 
 pub(crate) fn is_late_system(part: &Value) -> bool {
     part["text"]
         .as_str()
-        .is_some_and(|text| text.starts_with(LATE_SYSTEM))
+        .is_some_and(|text| text.starts_with(LATE_SYSTEM.0) && text.ends_with(LATE_SYSTEM.1))
 }
 
 /// Names of the freeform (`custom`) tools a Responses request declares. Other
@@ -267,7 +268,7 @@ fn chat_to_responses(body: &Value) -> Result<Value, String> {
         model
             .rsplit('/')
             .next()
-            .is_some_and(|m| m.starts_with("gpt-"))
+            .is_some_and(|m| m.starts_with("gpt-") && !m.starts_with("gpt-oss"))
     });
     let mut started = false;
     for m in body["messages"]
@@ -276,11 +277,14 @@ fn chat_to_responses(body: &Value) -> Result<Value, String> {
     {
         let role = m["role"].as_str().unwrap_or("user");
         if matches!(role, "system" | "developer") {
-            let text = text(&m["content"]);
+            let words = text(&m["content"]);
             if !started && !gpt {
-                instructions.push(text);
-            } else if !text.is_empty() {
-                input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]}));
+                instructions.push(words);
+            } else if !gpt {
+                // Another provider's Responses API may not know the developer role.
+                input.extend(late_system(&m["content"]).map(|text| json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})));
+            } else if !words.is_empty() {
+                input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":words}]}));
             }
             continue;
         }
@@ -537,8 +541,19 @@ fn chat_to_gemini(body: &Value) -> Result<Value, String> {
                     .unwrap()
                     .extend(parts);
             } else {
-                contents
-                    .push(json!({"role":if role=="assistant"{"model"}else{"user"},"parts":parts}));
+                let turn = json!({"role":if role=="assistant"{"model"}else{"user"},"parts":parts});
+                // Gemini refuses a function response that does not follow its call.
+                let late = |c: &&Value| {
+                    c["parts"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().all(is_late_system))
+                };
+                let after = if role == "tool" {
+                    contents.iter().rev().take_while(late).count()
+                } else {
+                    0
+                };
+                contents.insert(contents.len() - after, turn);
             }
         }
     }

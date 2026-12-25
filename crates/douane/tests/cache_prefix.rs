@@ -257,14 +257,22 @@ async fn a_later_reminder_stays_in_its_place_in_responses() {
             json!({"type":"message","role":"developer",
                 "content":[{"type":"input_text","text":text}]})
         };
+        // Newer GPT models never cache `instructions`: the rules open the
+        // input there. Others keep them where they already were, and get a
+        // reminder as user text: they may not know the developer role.
+        let gpt = model.starts_with("gpt-");
+        let reminder = if gpt {
+            developer(REMINDER)
+        } else {
+            json!({"type":"message","role":"user","content":[{"type":"input_text",
+                "text":format!("<system-reminder>\n{REMINDER}\n</system-reminder>")}]})
+        };
         assert_eq!(
             second["input"].as_array().unwrap().last(),
-            Some(&developer(REMINDER)),
+            Some(&reminder),
             "{model_id}"
         );
-        // Newer GPT models never cache `instructions`: the rules open the
-        // input there. Others keep them where they already were.
-        if model.starts_with("gpt-") {
+        if gpt {
             assert_eq!(first["instructions"], "");
             assert_eq!(first["input"][0], developer(RULES));
         } else {
@@ -326,6 +334,36 @@ fn a_reminder_among_parallel_tool_results_comes_after_them() {
         .map(|block| &block["type"])
         .collect();
     assert_eq!(kinds, ["tool_result", "tool_result", "text"]);
+
+    // Gemini refuses a function response that does not follow its call.
+    let sent = translate::request(&body, Dialect::Chat, Dialect::Gemini).unwrap();
+    let kinds: Vec<&str> = sent["contents"].as_array().unwrap()[2..]
+        .iter()
+        .map(|turn| match turn["parts"][0].get("functionResponse") {
+            Some(_) => "response",
+            None => "text",
+        })
+        .collect();
+    assert_eq!(kinds, ["response", "response", "text"]);
+}
+
+#[test]
+fn another_providers_responses_api_gets_no_developer_role() {
+    for (model, first, late) in [
+        ("gpt-6.3-astra", "developer", "developer"),
+        ("gpt-oss-120b", "user", "user"),
+        ("grok-5", "user", "user"),
+    ] {
+        let body = json!({"model":model,"messages":[
+            {"role":"system","content":RULES},
+            {"role":"user","content":"hi"},
+            {"role":"system","content":REMINDER}]});
+        let sent = translate::request(&body, Dialect::Chat, Dialect::Responses).unwrap();
+        let input = sent["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], first, "{sent}");
+        assert_eq!(input.last().unwrap()["role"], late, "{sent}");
+        assert_eq!(sent["instructions"] == RULES, first == "user", "{sent}");
+    }
 }
 
 #[tokio::test]
@@ -335,7 +373,6 @@ async fn a_translated_conversation_carries_a_stable_cache_key() {
         (custom("chat", "m"), "openrouter.ai", None),
         (custom("responses", "m"), "api.openai.com", None),
         (custom("responses", "m"), "api.x.ai", None),
-        (custom("chat", "m"), "api.grok.com", None),
         (subscription("meta", "m"), "localhost", None),
         (
             subscription("xai", "m"),
@@ -422,8 +459,10 @@ async fn a_chat_client_on_claude_gets_its_prefix_marked() {
             .send("/v1/chat/completions", &chat_client(model))
             .await
             .body;
-        assert_eq!(markers(&sent), 3, "{sent}");
+        assert_eq!(markers(&sent), 4, "{sent}");
         assert_eq!(sent["tools"][1]["cache_control"], marker);
+        // The end of the turn before, for a turn longer than Anthropic looks back.
+        assert_eq!(sent["messages"][0]["content"][0]["cache_control"], marker);
         assert_eq!(
             sent["system"],
             json!([{"type":"text","text":RULES,"cache_control":marker}])

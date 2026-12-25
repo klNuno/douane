@@ -23,9 +23,12 @@ fn a_reminder_kept_in_place_does_not_change_who_started_a_copilot_turn() {
         {"role":"assistant","content":null,"tool_calls":[call]},
         {"role":"tool","tool_call_id":"t1","content":"done"},
         {"role":"system","content":"reminder"}]);
-    for (messages, initiator) in [(user, "user"), (tool, "agent")] {
+    let mut asked = tool.clone();
+    asked[3] =
+        json!({"role":"user","content":"<system-reminder>\nx\n</system-reminder>\nmy question"});
+    for (messages, initiator) in [(user, "user"), (tool, "agent"), (asked, "user")] {
         let chat = json!({"model":"m","messages":messages});
-        for wire in [Dialect::Messages, Dialect::Responses] {
+        for wire in [Dialect::Messages, Dialect::Responses, Dialect::Chat] {
             let sent = translate::request(&chat, Dialect::Chat, wire).unwrap();
             assert_eq!(copilot_initiator(&sent, wire, false), initiator, "{sent}");
         }
