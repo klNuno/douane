@@ -1,5 +1,6 @@
 use crate::{
     ledger::{Call, Ledger},
+    prompt_cache::Prefix,
     state::AppState,
     subscriptions::{AccountCredential, SubscriptionProvider, antigravity_user_agent},
     translate::{self, Bridge, Dialect, Frames},
@@ -14,7 +15,10 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -80,6 +84,7 @@ pub fn error(status: StatusCode, message: &str) -> Response {
 }
 /// GitHub Copilot's API. Enterprise accounts carry their own base URL.
 mod attempt;
+mod keepalive;
 mod ledger;
 mod request;
 mod sse;

@@ -561,7 +561,24 @@ pub(crate) async fn choose(
         return Ok((first.model, first.accounts, session));
     }
     let hint = provider_hint(state, body, headers, client).await;
-    choose_with_owner(state, body, headers, client, hint, None, false, false).await
+    let prefix = cached_prefix(headers, body);
+    choose_with_owner(
+        state,
+        body,
+        headers,
+        client,
+        hint,
+        prefix.as_ref(),
+        None,
+        false,
+        false,
+    )
+    .await
+}
+
+/// The conversation of a Messages request, as Anthropic's cache sees it.
+fn cached_prefix(headers: &HeaderMap, body: &Value) -> Option<Prefix> {
+    Prefix::of(crate::affinity::session_key(headers, body).as_deref(), body)
 }
 
 /// The auto model a request names and its configured sources.
@@ -580,6 +597,7 @@ pub(super) async fn choose_with_owner(
     headers: &HeaderMap,
     client: Option<&crate::clients::Client>,
     provider_hint: Option<&str>,
+    prefix: Option<&Prefix>,
     owner: Option<&str>,
     gemini: bool,
     advance_rotation: bool,
@@ -590,12 +608,20 @@ pub(super) async fn choose_with_owner(
         .ok_or("model is required")
         .inspect_err(|reason| selection_refused(state, client, reason))?;
     let session = crate::affinity::session_key(headers, body);
+    let holder = prefix.and_then(|prefix| {
+        state
+            .prompt_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .holder(prefix)
+    });
     let (upstream, accounts) = state
         .candidates_with_owner(
             model,
             provider_hint,
             session.as_deref(),
             client,
+            holder.as_deref(),
             owner,
             gemini,
             advance_rotation,
@@ -620,6 +646,7 @@ pub(super) struct RelayRequest {
     /// When a source of the auto model left out for its limits is back.
     pub auto_back: Option<time::OffsetDateTime>,
     pub session: Option<String>,
+    pub prefix: Option<Prefix>,
     pub from: Dialect,
     pub stream: bool,
     pub headers: HeaderMap,
@@ -639,6 +666,10 @@ pub(super) struct UpstreamRequest {
     pub mistral_chat: bool,
     pub request_headers: HeaderMap,
     pub bytes: Bytes,
+    /// How long Claude keeps this prompt cached, when it does.
+    pub cached_for: Option<Duration>,
+    /// The client asked for longer than that.
+    pub shortened: bool,
 }
 
 impl RelayRequest {
@@ -766,6 +797,7 @@ impl RelayRequest {
                     auto: Some(requested),
                     auto_back,
                     session,
+                    prefix: None,
                     from,
                     stream,
                     headers,
@@ -776,6 +808,11 @@ impl RelayRequest {
                 candidates,
             ));
         }
+        let prefix = if from == Dialect::Messages && !count_tokens {
+            cached_prefix(&headers, &value)
+        } else {
+            None
+        };
         let hint = provider_hint(state, &value, &headers, Some(&client)).await;
         let (model, candidates, session) = match choose_with_owner(
             state,
@@ -783,6 +820,7 @@ impl RelayRequest {
             &headers,
             Some(&client),
             hint,
+            prefix.as_ref(),
             owner.as_deref(),
             gemini.is_some(),
             true,
@@ -808,6 +846,7 @@ impl RelayRequest {
                 auto: None,
                 auto_back: None,
                 session,
+                prefix,
                 from,
                 stream,
                 headers,
@@ -1062,6 +1101,14 @@ impl RelayRequest {
                 );
             }
         }
+        let (mut cached_for, mut shortened) = (None, false);
+        if account.provider == SubscriptionProvider::Claude && native {
+            // Without a prefix nothing would read the short cache again.
+            shortened = self.prefix.is_some()
+                && state.config.read().await.settings.claude_short_cache
+                && crate::prompt_cache::shorten(&mut translated);
+            cached_for = crate::prompt_cache::lifetime(&mut translated);
+        }
         let bytes = match serde_json::to_vec(&translated) {
             Ok(v) => Bytes::from(v),
             Err(_) => return Err(error(StatusCode::BAD_REQUEST, "cannot serialize request")),
@@ -1080,6 +1127,8 @@ impl RelayRequest {
             mistral_chat,
             request_headers,
             bytes,
+            cached_for,
+            shortened,
         })
     }
 }

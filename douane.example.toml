@@ -25,6 +25,9 @@ share_release = "last-seventh"
 # Claude models other than Fable go first to the accounts whose Fable week is
 # used up, so the accounts that still have Fable keep their week for it.
 keep_fable = false
+# Ask Claude for its five-minute prompt cache instead of the one-hour one, and
+# read it again during the pauses of a conversation so that it stays alive.
+claude_short_cache = false
 
 [settings.provider_strategies]
 # claude = "reset-first"

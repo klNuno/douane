@@ -39,7 +39,9 @@ pub(super) fn local_refusal(
 pub(crate) struct CallGuard {
     pub call: Call,
     pub complete: bool,
-    start: Instant,
+    /// The answer ended on a tool call, so its client comes back.
+    pub tool: Arc<AtomicBool>,
+    pub start: Instant,
     ledger: Arc<Ledger>,
     uncached_input: Option<u64>,
     clients: Option<(Arc<crate::clients::Clients>, u64)>,
@@ -62,6 +64,7 @@ impl CallGuard {
                 ..Call::default()
             },
             complete: false,
+            tool: Arc::default(),
             start: Instant::now(),
             ledger,
             uncached_input: None,
@@ -145,6 +148,9 @@ impl CallGuard {
                 self.call.input_tokens =
                     uncached + self.call.cache_read_tokens + self.call.cache_write_tokens;
             }
+        }
+        if value["stop_reason"] == "tool_use" || value["delta"]["stop_reason"] == "tool_use" {
+            self.tool.store(true, Ordering::Relaxed);
         }
         if matches!(
             value["type"].as_str(),
