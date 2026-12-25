@@ -231,7 +231,7 @@ impl PromptCache {
             .filter(|held| held.turn == turn)
         {
             match read_at {
-                Some(start) => held.warm_until = start + FIVE_MINUTES,
+                Some(start) => held.warm_until = held.warm_until.max(start + FIVE_MINUTES),
                 None => held.replay = None,
             }
         }
@@ -340,13 +340,18 @@ mod tests {
         };
         let mut cache = PromptCache::default();
         let start = Instant::now();
-        let mut accepted = |account: &str, lifetime| {
+        let accepted = |cache: &mut PromptCache, account: &str, lifetime| {
             cache.accepted(&prefix, account, start, lifetime, Arc::default(), None);
             cache.prefixes[&prefix].warm_until - start
         };
-        assert_eq!(accepted("a", HOUR), HOUR);
-        assert_eq!(accepted("a", FIVE_MINUTES), HOUR);
-        assert_eq!(accepted("b", FIVE_MINUTES), FIVE_MINUTES, "starts over");
+        assert_eq!(accepted(&mut cache, "a", HOUR), HOUR);
+        assert_eq!(accepted(&mut cache, "a", FIVE_MINUTES), HOUR);
+        // Nor does a refresh of an earlier request.
+        let turn = cache.prefixes[&prefix].turn;
+        cache.refreshed(&prefix, turn, Some(start));
+        assert_eq!(cache.prefixes[&prefix].warm_until - start, HOUR);
+        let other = accepted(&mut cache, "b", FIVE_MINUTES);
+        assert_eq!(other, FIVE_MINUTES, "another account starts over");
     }
 
     #[test]
