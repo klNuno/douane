@@ -143,6 +143,8 @@ impl PromptCache {
     }
 
     /// Records an accepted request. Returns its turn when `replay` is kept.
+    /// One without a replay, such as the suggestion Claude Code asks for after
+    /// each answer, leaves the conversation its refreshes.
     pub fn accepted(
         &mut self,
         prefix: &Prefix,
@@ -159,7 +161,10 @@ impl PromptCache {
                 return None;
             }
         }
-        self.prefixes.remove(prefix);
+        let earlier = self
+            .prefixes
+            .remove(prefix)
+            .filter(|held| held.account == account);
         let replay = replay
             .filter(|replay| {
                 let used: usize = self
@@ -171,6 +176,18 @@ impl PromptCache {
                 used + replay.body.len() <= REPLAY_MEMORY
             })
             .map(Arc::new);
+        let mut warm_until = started + lifetime;
+        if let Some(earlier) = earlier {
+            warm_until = warm_until.max(earlier.warm_until);
+            if replay.is_none() {
+                let held = Held {
+                    warm_until,
+                    ..earlier
+                };
+                self.prefixes.insert(prefix.clone(), held);
+                return None;
+            }
+        }
         self.turns += 1;
         let turn = self.turns;
         let kept = replay.is_some();
@@ -178,7 +195,7 @@ impl PromptCache {
             prefix.clone(),
             Held {
                 account: account.into(),
-                warm_until: started + lifetime,
+                warm_until,
                 turn,
                 tool,
                 replay,
@@ -214,7 +231,7 @@ impl PromptCache {
             .filter(|held| held.turn == turn)
         {
             match read_at {
-                Some(start) => held.warm_until = start + FIVE_MINUTES,
+                Some(start) => held.warm_until = held.warm_until.max(start + FIVE_MINUTES),
                 None => held.replay = None,
             }
         }
@@ -313,6 +330,28 @@ mod tests {
         );
         assert_eq!(lifetime(&mut marked(hour, five)), Some(FIVE_MINUTES));
         assert_eq!(lifetime(&mut marked(Value::Null, Value::Null)), None);
+    }
+
+    #[test]
+    fn a_side_request_does_not_shorten_an_hour() {
+        let prefix = Prefix {
+            session: "one".into(),
+            opening: "hello".into(),
+        };
+        let mut cache = PromptCache::default();
+        let start = Instant::now();
+        let accepted = |cache: &mut PromptCache, account: &str, lifetime| {
+            cache.accepted(&prefix, account, start, lifetime, Arc::default(), None);
+            cache.prefixes[&prefix].warm_until - start
+        };
+        assert_eq!(accepted(&mut cache, "a", HOUR), HOUR);
+        assert_eq!(accepted(&mut cache, "a", FIVE_MINUTES), HOUR);
+        // Nor does a refresh of an earlier request.
+        let turn = cache.prefixes[&prefix].turn;
+        cache.refreshed(&prefix, turn, Some(start));
+        assert_eq!(cache.prefixes[&prefix].warm_until - start, HOUR);
+        let other = accepted(&mut cache, "b", FIVE_MINUTES);
+        assert_eq!(other, FIVE_MINUTES, "another account starts over");
     }
 
     #[test]
