@@ -32,10 +32,10 @@ pub(super) fn prepare_mistral_chat(url: &str, body: &mut Value) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    // Mistral rejects the empty reasoning_content sent in tool-call history.
+    // Mistral rejects reasoning_content in history: the empty one of a tool
+    // call, and the reasoning of an answer that came from another provider.
     for message in messages {
         if message["role"] == "assistant"
-            && message["reasoning_content"].as_str() == Some("")
             && let Some(message) = message.as_object_mut()
         {
             message.remove("reasoning_content");
@@ -551,8 +551,25 @@ pub(crate) async fn choose(
     headers: &HeaderMap,
     client: Option<&crate::clients::Client>,
 ) -> Result<(String, Vec<AccountCredential>, Option<String>), String> {
+    if let Some((requested, sources)) = auto_model(state, body).await {
+        let session = crate::affinity::session_key(headers, body);
+        let (mut routes, _) = state
+            .auto_routes(&requested, &sources, session.as_deref(), client, false)
+            .await
+            .inspect_err(|reason| selection_refused(state, client, reason))?;
+        let first = routes.swap_remove(0);
+        return Ok((first.model, first.accounts, session));
+    }
     let hint = provider_hint(state, body, headers, client).await;
     choose_with_owner(state, body, headers, client, hint, None, false, false).await
+}
+
+/// The auto model a request names and its configured sources.
+pub(crate) async fn auto_model(state: &AppState, body: &Value) -> Option<(String, Vec<String>)> {
+    let requested = body["model"].as_str()?;
+    let config = state.config.read().await;
+    let sources = config.auto_sources(requested)?;
+    Some((requested.to_owned(), sources.to_vec()))
 }
 
 /// `gemini` for a Gemini API request, the only one Antigravity accounts serve.
@@ -588,15 +605,26 @@ pub(super) async fn choose_with_owner(
     Ok((upstream, accounts, session))
 }
 
+/// One account to try. For an auto model, `source` is the model it is tried
+/// with: its configured id and the name its provider knows.
+pub(super) struct Candidate {
+    pub account: AccountCredential,
+    pub source: Option<Arc<(String, String)>>,
+}
+
 pub(super) struct RelayRequest {
     pub client: Option<crate::clients::Client>,
     pub model: String,
+    /// The auto model asked for, whose sources may be tried in turn.
+    pub auto: Option<String>,
+    /// When a source of the auto model left out for its limits is back.
+    pub auto_back: Option<time::OffsetDateTime>,
     pub session: Option<String>,
     pub from: Dialect,
     pub stream: bool,
     pub headers: HeaderMap,
     value: Value,
-    count_tokens: bool,
+    pub count_tokens: bool,
     compact: bool,
 }
 
@@ -619,7 +647,7 @@ impl RelayRequest {
         path: &str,
         mut headers: HeaderMap,
         body: Bytes,
-    ) -> Result<(Self, Vec<AccountCredential>), Response> {
+    ) -> Result<(Self, Vec<Candidate>), Response> {
         let client = match state.clients.authenticate(&headers) {
             Ok(client) => client,
             Err(refusal) => return Err(error(StatusCode::UNAUTHORIZED, refusal.message())),
@@ -684,6 +712,70 @@ impl RelayRequest {
             value["model"] = json!(gemini_model(state, &client, model, &value).await);
         }
         let stream = value["stream"].as_bool().unwrap_or(false);
+        if gemini.is_none()
+            && let Some((requested, sources)) = auto_model(state, &value).await
+        {
+            let session = crate::affinity::session_key(&headers, &value);
+            let (mut routes, auto_back) = state
+                .auto_routes(
+                    &requested,
+                    &sources,
+                    session.as_deref(),
+                    Some(&client),
+                    true,
+                )
+                .await
+                .inspect_err(|reason| selection_refused(state, Some(&client), reason))
+                .map_err(|reason| refusal(&reason))?;
+            // Only the provider that kept the earlier answer can continue it.
+            if !value["previous_response_id"].is_null() || !value["conversation"].is_null() {
+                let kept = session.as_deref().and_then(|key| {
+                    state
+                        .affinity
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&requested, key)
+                });
+                routes.retain(|route| kept.as_deref() == Some(route.id.as_str()));
+                if routes.is_empty() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"error":{"type":"invalid_request_error",
+                            "code":"previous_response_not_found","param":"previous_response_id",
+                            "message":"The source that kept this response is not available. \
+                                       Send the full input without previous_response_id."}})),
+                    )
+                        .into_response());
+                }
+            }
+            let candidates = routes
+                .into_iter()
+                .flat_map(|route| {
+                    let source = Arc::new((route.id, route.model));
+                    route.accounts.into_iter().map(move |account| Candidate {
+                        account,
+                        source: Some(source.clone()),
+                    })
+                })
+                .collect();
+            return Ok((
+                Self {
+                    client: Some(client),
+                    // `target` names the source's model before each attempt.
+                    model: requested.clone(),
+                    auto: Some(requested),
+                    auto_back,
+                    session,
+                    from,
+                    stream,
+                    headers,
+                    value,
+                    count_tokens,
+                    compact: path.ends_with("/responses/compact"),
+                },
+                candidates,
+            ));
+        }
         let hint = provider_hint(state, &value, &headers, Some(&client)).await;
         let (model, candidates, session) = match choose_with_owner(
             state,
@@ -713,6 +805,8 @@ impl RelayRequest {
             Self {
                 client: Some(client),
                 model,
+                auto: None,
+                auto_back: None,
                 session,
                 from,
                 stream,
@@ -721,8 +815,36 @@ impl RelayRequest {
                 count_tokens,
                 compact: path.ends_with("/responses/compact"),
             },
-            candidates,
+            candidates
+                .into_iter()
+                .map(|account| Candidate {
+                    account,
+                    source: None,
+                })
+                .collect(),
         ))
+    }
+
+    /// Points the request at the model of the candidate about to be tried.
+    pub fn target(&mut self, candidate: &Candidate) {
+        if let Some(source) = &candidate.source
+            && self.model != source.1
+        {
+            self.model.clone_from(&source.1);
+            self.value["model"] = json!(source.1);
+            if self.headers.contains_key("x-grok-model-override")
+                && let Ok(named) = source.1.parse()
+            {
+                self.headers.insert("x-grok-model-override", named);
+            }
+        }
+    }
+
+    /// Whether an auto model may ask its next source after `status`, which the
+    /// relay would otherwise hand to the client: this source does not serve
+    /// the model or is down. Any other refusal is about the request itself.
+    pub fn may_change_source(&self, status: StatusCode) -> bool {
+        self.auto.is_some() && (status == StatusCode::NOT_FOUND || status.is_server_error())
     }
 
     pub fn can_retry_codex(&self) -> bool {
@@ -774,6 +896,23 @@ impl RelayRequest {
             url.push_str("/count_tokens");
         }
         let custom = translate::custom_tools(value, from);
+        let mut portable = None;
+        if self.auto.is_some() && from == Dialect::Chat {
+            let thinking = state
+                .models
+                .read()
+                .await
+                .iter()
+                .find(|m| {
+                    m.provider == account.provider
+                        && m.upstream_id == *model
+                        && m.route == account.route
+                })
+                .and_then(|m| m.thinking.clone());
+            let body = portable.insert(value.clone());
+            crate::openai_reasoning::portable(body, thinking.as_ref());
+        }
+        let value = portable.as_ref().unwrap_or(value);
         let mut translated = match translate::request(value, from, to) {
             Ok(v) => v,
             Err(e) => return Err(error(StatusCode::BAD_REQUEST, &e)),

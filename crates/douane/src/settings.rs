@@ -1,5 +1,6 @@
 //! Runtime configuration. Subscription credentials live in the auth directory.
 
+use crate::subscriptions::SubscriptionProvider;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +14,26 @@ pub struct Config {
     pub server: Server,
     pub settings: Settings,
     pub disabled_models: BTreeSet<String>,
+    /// Models served as `auto/<name>`: each request goes to the first of its
+    /// sources that still has quota.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_models: BTreeMap<String, AutoModel>,
 }
+
+/// The model prefix of [`Config::auto_models`]. No custom endpoint may take it.
+pub const AUTO_ROUTE: &str = "auto";
+
+/// One model served from several sources.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoModel {
+    /// The name clients show; the first listed source's name without one.
+    pub name: Option<String>,
+    /// Full model ids (`<provider or route>/<model>`), first choice first.
+    pub models: Vec<String>,
+}
+
+const MAX_AUTO_SOURCES: usize = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -336,11 +356,55 @@ impl Settings {
     }
 }
 impl Config {
+    /// The sources of `auto/<name>`, or nothing for any other model id.
+    pub fn auto_sources(&self, requested: &str) -> Option<&[String]> {
+        let (prefix, name) = requested.split_once('/')?;
+        (prefix == AUTO_ROUTE)
+            .then(|| self.auto_models.get(name))
+            .flatten()
+            .map(|auto| auto.models.as_slice())
+    }
+
+    fn validate_auto_models(&self) -> Result<()> {
+        for (name, auto) in &self.auto_models {
+            if !window_id(name) || name.contains('/') {
+                bail!("an auto model name takes 1 to {MAX_WINDOW_ID} characters without a slash");
+            }
+            if auto.models.is_empty() || auto.models.len() > MAX_AUTO_SOURCES {
+                bail!("auto model {name} takes 1 to {MAX_AUTO_SOURCES} sources");
+            }
+            for id in &auto.models {
+                if !id.split_once('/').is_some_and(|(pool, model)| {
+                    !pool.is_empty() && pool != AUTO_ROUTE && !model.is_empty()
+                }) {
+                    bail!("auto model {name}: {id:?} is not a <provider or route>/<model> id");
+                }
+                let pool = id.split('/').next().unwrap_or_default();
+                match SubscriptionProvider::parse(pool) {
+                    Some(SubscriptionProvider::Antigravity) => {
+                        bail!(
+                            "auto model {name}: Antigravity models are served by the Gemini API only"
+                        )
+                    }
+                    Some(provider) if provider.as_str() != pool => {
+                        bail!(
+                            "auto model {name}: write {id:?} with {:?}",
+                            provider.as_str()
+                        )
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut config: Self = toml::from_str(&content).context("invalid configuration; douane 0.2 uses subscription accounts instead of vault/provider/client sections")?;
         config.settings.validate()?;
+        config.validate_auto_models()?;
         config.server.normalize()?;
         let parent = path.parent().unwrap_or(Path::new("."));
         if config.server.auth_dir.is_relative() {

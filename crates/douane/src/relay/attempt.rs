@@ -1,6 +1,10 @@
 use super::*;
 use crate::subscriptions::cooldown::{Transport, classify_http, google_refusal};
 use time::OffsetDateTime;
+
+/// On an auto model's answer: the id of the source that gave it.
+const SOURCE_HEADER: &str = "x-douane-source";
+
 pub async fn forward(
     State(state): State<Arc<AppState>>,
     OriginalUri(uri): OriginalUri,
@@ -21,10 +25,11 @@ async fn relay_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (request, candidates) = match RelayRequest::parse(&state, uri.path(), headers, body).await {
-        Ok(request) => request,
-        Err(answer) => return answer,
-    };
+    let (mut request, candidates) =
+        match RelayRequest::parse(&state, uri.path(), headers, body).await {
+            Ok(request) => request,
+            Err(answer) => return answer,
+        };
     // This bounds each wait on upstream. A long stream may keep sending events.
     let idle = Duration::from_secs(state.config.read().await.settings.request_timeout_seconds);
     let mut last_status = StatusCode::BAD_GATEWAY;
@@ -32,8 +37,14 @@ async fn relay_request(
     let mut last_reason = None;
     let mut previous = None;
     let mut tried = Vec::new();
+    let mut gone = None;
     let mut candidates = candidates.into_iter();
     while let Some(candidate) = candidates.next() {
+        request.target(&candidate);
+        let Candidate {
+            account: candidate,
+            source,
+        } = candidate;
         let mut account = match state.oauth.credential(&candidate.id).await {
             Ok(account) => account,
             Err(_) => {
@@ -46,9 +57,13 @@ async fn relay_request(
         };
         let upstream = match request.prepare(&state, &account).await {
             Ok(upstream) => upstream,
+            // Another source may speak a dialect this one cannot.
+            Err(_) if request.auto.is_some() && (candidates.len() > 0 || !tried.is_empty()) => {
+                continue;
+            }
             Err(answer) => return answer,
         };
-        tried.push(account.id.clone());
+        tried.push((account.id.clone(), request.model.clone()));
         let (mut call, receipt) = send(
             &state,
             &request,
@@ -78,6 +93,7 @@ async fn relay_request(
                 continue;
             }
         };
+        let earlier = last_status;
         last_status = response.status();
         call.call.status = last_status.as_u16();
         state.observe_usage(&account.id).await;
@@ -119,22 +135,57 @@ async fn relay_request(
             } else {
                 SuccessBody::Json(response)
             };
-            return success(
+            let mut answer = success(
                 &state, &request, upstream, account, body, passed, call, idle,
             )
             .await;
+            if let (Some(auto), Some(source)) = (&request.auto, &source) {
+                serve_from(&state, auto, &source.0, &request, &mut answer);
+            }
+            return answer;
         }
         match refusal(
             &state, &request, &upstream, &account, response, passed, &mut call, idle, received,
         )
         .await
         {
-            Attempt::Finish(answer) => return answer,
+            Attempt::Finish(answer) => {
+                if !request.may_change_source(last_status) {
+                    return answer;
+                }
+                // Every account of this source would answer the same.
+                while candidates
+                    .as_slice()
+                    .first()
+                    .is_some_and(|next| next.source == source)
+                {
+                    candidates.next();
+                }
+                // A refusal that names a wait says more to the client than
+                // this one, so it stays the answer when no source is left.
+                tried.pop();
+                last_status = earlier;
+                previous = Some(call);
+                gone = Some(answer);
+            }
             Attempt::Retry(native, reason) => {
                 previous = Some(call);
                 last_native = native;
                 last_reason = reason;
             }
+        }
+    }
+    if tried.is_empty() {
+        if let Some(until) = request.auto_back {
+            let mut answer = error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "the sources of this model that can serve it are out of quota",
+            );
+            super::wait_until(&mut answer, until, false);
+            return answer;
+        }
+        if let Some(answer) = gone {
+            return answer;
         }
     }
     let mut answer = match (last_native, last_reason) {
@@ -152,21 +203,49 @@ async fn relay_request(
     };
     // A native refusal describes only the last account. Another account
     // tried for this request can be available sooner.
-    if (tried.len() > 1 || !answer.headers().contains_key(header::RETRY_AFTER))
-        && let Some(until) = first_retry(&state, &tried, &request.model).await
+    if (tried.len() > 1
+        || request.auto_back.is_some()
+        || !answer.headers().contains_key(header::RETRY_AFTER))
+        && let Some(until) = first_retry(&state, &tried).await
     {
+        let until = request.auto_back.map_or(until, |back| back.min(until));
         super::wait_until(&mut answer, until, false);
     }
     answer
 }
 
+/// Tells the client which source of an auto model answered, and keeps the
+/// conversation on it.
+fn serve_from(
+    state: &AppState,
+    auto: &str,
+    source: &str,
+    request: &RelayRequest,
+    answer: &mut Response,
+) {
+    if !answer.status().is_success() {
+        return;
+    }
+    if let Ok(value) = source.parse() {
+        answer.headers_mut().insert(SOURCE_HEADER, value);
+    }
+    // Few sources count tokens: the one that does is not the conversation's.
+    if let Some(key) = request.session.as_ref().filter(|_| !request.count_tokens) {
+        state
+            .affinity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind(auto, key, source);
+    }
+}
+
 /// When douane will ask one of the accounts it just tried again: the
-/// earliest cooldown they now hold for `model`. A provider that refuses
+/// earliest cooldown they now hold for the model each was asked. A provider that refuses
 /// without naming a wait still gets its client the real one.
-async fn first_retry(state: &AppState, tried: &[String], model: &str) -> Option<OffsetDateTime> {
+async fn first_retry(state: &AppState, tried: &[(String, String)]) -> Option<OffsetDateTime> {
     let now = OffsetDateTime::now_utc();
     let mut first: Option<OffsetDateTime> = None;
-    for id in tried {
+    for (id, model) in tried {
         let until = state.accounts.get(id).await?.retry_at(model)?;
         if until <= now {
             // That account is free again at once: no wait to name.

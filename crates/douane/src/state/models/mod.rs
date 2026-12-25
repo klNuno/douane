@@ -1,4 +1,5 @@
 use super::AppState;
+use crate::settings::{AUTO_ROUTE, AutoModel};
 use crate::subscriptions::{AccountCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -354,7 +355,15 @@ impl AppState {
         // Read disables with the catalog locked so a change made during the
         // live reads is reflected in the rows we publish.
         let mut published = self.models.write().await;
-        let disabled = self.config.read().await.disabled_models.clone();
+        let config = self.config.read().await.clone();
+        let disabled = &config.disabled_models;
+        let mut models = models;
+        models.retain(|_, model| model.route.as_deref() != Some(AUTO_ROUTE));
+        for (name, auto) in &config.auto_models {
+            if let Some(row) = auto_row(name, auto, &models) {
+                models.insert(row.id.clone(), row);
+            }
+        }
         self.listed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -393,6 +402,23 @@ impl AppState {
             )
         }));
     }
+}
+
+/// The catalog row of an auto model, once one of its sources is listed. Its
+/// limits are the smallest of its sources, since any of them may answer.
+fn auto_row(name: &str, auto: &AutoModel, models: &BTreeMap<String, Model>) -> Option<Model> {
+    let sources: Vec<&Model> = auto.models.iter().filter_map(|id| models.get(id)).collect();
+    let id = format!("{AUTO_ROUTE}/{name}");
+    Some(Model {
+        name: auto.name.clone().unwrap_or(sources.first()?.name.clone()),
+        context_length: sources.iter().filter_map(|m| m.context_length).min(),
+        max_output_tokens: sources.iter().filter_map(|m| m.max_output_tokens).min(),
+        thinking: sources.iter().find_map(|m| m.thinking.clone()),
+        route: Some(AUTO_ROUTE.into()),
+        upstream_id: id.clone(),
+        id,
+        ..Model::default()
+    })
 }
 
 enum Discovery {

@@ -1,5 +1,6 @@
 use super::{AppState, Json, State, StatusCode, error, json};
 use super::{Params, SubscriptionProvider};
+use crate::settings::AUTO_ROUTE;
 use crate::state::{CodexEntry, Model, SpeedCapability, SpeedOption, catalog_rank, tier_id};
 use axum::{
     extract::{Path, Query},
@@ -201,10 +202,37 @@ async fn list_models(
         .await
         .into_iter()
         .partition(|a| a.provider == SubscriptionProvider::Codex);
-    let disabled = state.config.read().await.disabled_models.clone();
+    let config = state.config.read().await.clone();
     let upstream = query.ids.as_deref() == Some("upstream");
     let models = state.models.read().await;
-    let (codex, _) = state.codex_entries(&models, &codex_accounts, client, &disabled);
+    let (codex, _) = state.codex_entries(&models, &codex_accounts, client, &config.disabled_models);
+    // Whether this client has an account that serves the model.
+    let served = |m: &Model| match m.provider {
+        SubscriptionProvider::Antigravity => false,
+        SubscriptionProvider::Codex => codex.contains_key(&m.id),
+        _ => accounts.iter().any(|a| {
+            a.provider == m.provider
+                && a.route == m.route
+                && a.offers_model(&m.upstream_id)
+                && client
+                    .is_none_or(|c| c.may_use(a) && state.serves(&a.id, &m.upstream_id, a.provider))
+        }),
+    };
+    // The sources of an auto model this client can reach, first choice first.
+    let sources = |m: &Model| -> Option<Vec<&String>> {
+        (m.route.as_deref() == Some(AUTO_ROUTE)).then(|| {
+            config
+                .auto_sources(&m.id)
+                .unwrap_or_default()
+                .iter()
+                .filter(|id| {
+                    models
+                        .iter()
+                        .any(|source| source.id == **id && source.enabled && served(source))
+                })
+                .collect()
+        })
+    };
     let mut listed: Vec<_> = models
         .iter()
         .filter(|m| {
@@ -216,18 +244,7 @@ async fn list_models(
             });
             m.enabled
                 && matches_provider
-                && match m.provider {
-                    SubscriptionProvider::Antigravity => false,
-                    SubscriptionProvider::Codex => codex.contains_key(&m.id),
-                    _ => accounts.iter().any(|a| {
-                        a.provider == m.provider
-                            && a.route == m.route
-                            && a.offers_model(&m.upstream_id)
-                            && client.is_none_or(|c| {
-                                c.may_use(a) && state.serves(&a.id, &m.upstream_id, a.provider)
-                            })
-                    }),
-                }
+                && sources(m).map_or_else(|| served(m), |sources| !sources.is_empty())
         })
         .collect();
     if upstream {
@@ -243,7 +260,13 @@ async fn list_models(
     }
     let data: Vec<_> = listed
         .into_iter()
-        .map(|m| public_model(m, upstream, codex.get(&m.id)))
+        .map(|m| {
+            let mut row = public_model(m, upstream, codex.get(&m.id));
+            if let Some(sources) = sources(m) {
+                row["sources"] = json!(sources);
+            }
+            row
+        })
         .collect();
     json!({"object":"list","data":data})
 }

@@ -94,8 +94,8 @@ pub use request::{
     ANTIGRAVITY_API, COPILOT_API, COPILOT_API_VERSION, COPILOT_USER_AGENT, endpoint,
 };
 pub(crate) use request::{
-    CLAUDE_USER_AGENT, CODEX_USER_AGENT, GEMINI_USER_AGENT, choose, upstream, upstream_headers,
-    uses_codex_catalog,
+    CLAUDE_USER_AGENT, CODEX_USER_AGENT, GEMINI_USER_AGENT, auto_model, choose, upstream,
+    upstream_headers, uses_codex_catalog,
 };
 pub(crate) use sse::read_bounded;
 use sse::*;

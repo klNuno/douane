@@ -2,7 +2,8 @@ use super::*;
 
 /// A route names a custom endpoint in model ids (`deepseek/deepseek-chat`):
 /// 1 to 32 lowercase letters, digits, `-` or `_`, never a provider's name,
-/// which would make `<route>/<model>` ambiguous.
+/// which would make `<route>/<model>` ambiguous, nor `auto`, which names the
+/// configured auto models.
 pub fn valid_route(route: &str) -> bool {
     route.len() <= 32
         && route
@@ -12,6 +13,7 @@ pub fn valid_route(route: &str) -> bool {
         && route
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && route != crate::settings::AUTO_ROUTE
         && SubscriptionProvider::parse(route).is_none()
 }
 

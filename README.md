@@ -236,7 +236,7 @@ Any OpenAI-, Anthropic- or Responses-compatible API becomes a route: its keys se
 
 | Field | Meaning |
 | --- | --- |
-| `route` | Model prefix: 1 to 32 lowercase letters, digits, `-` or `_`, never a provider's name |
+| `route` | Model prefix: 1 to 32 lowercase letters, digits, `-` or `_`, never a provider's name nor `auto` |
 | `base_url` | The API root, usually ending in `/v1` |
 | `dialect` | What the API speaks: `chat`, `responses` or `messages`; douane translates the client's format to it. Absent forwards the client's format unchanged |
 | `models` | Model ids to serve; empty serves every model the API lists at `/v1/models` |
@@ -265,6 +265,20 @@ The **Models** page lists models under their provider or route, each one folded 
 Custom endpoints and OpenCode Go take what their own listing leaves out (effort levels, context and output limits, readable names) from the [models.dev](https://models.dev) catalog: the provider is matched by its base URL (Mistral by host), a model by its exact id, and listing facts and effort probes win. An endpoint the catalog does not list whose row says the model reasons (`capabilities.reasoning` or `supports_reasoning`) without naming levels takes the effort list most catalog providers give that exact id. A model the catalog marks without reasoning lists `reasoning_efforts: []`, and models that cannot chat (embedding, OCR, speech) leave the list. douane reads `https://models.dev/api.json` at most once a day, without credentials, keeps the last good copy as `models.dev.json` beside the database and never waits for it to list models.
 
 On OpenRouter, `:batch` rows are left out and each base chat model offers OpenRouter's provider sorting as speed tiers: `service_tier: "priority"` (or `"fast"`) in Chat Completions and Responses, or `speed: "fast"` in Messages, sends the model as `:nitro` (fastest providers first), and `service_tier: "flex"` as `:floor` (cheapest first). The tier field leaves the request; a tier the model does not offer is ignored.
+
+## Auto models
+
+An auto model is one id served by several of your sources, for a model you have through more than one subscription. Add it to the configuration file and restart douane:
+
+```toml
+[auto_models.deepseek-flash]
+name = "DeepSeek Flash"
+models = ["deepseek/deepseek-flash", "opencode_go/deepseek-v4.1-flash"] # first choice first
+```
+
+Clients then see `auto/deepseek-flash` beside the sources, which stay listed under their own ids. Each request goes to the first source with quota left, paid credits of a subscription after every quota; one that refuses for quota, is down or does not serve the model gives way to the next before anything reaches the client. A conversation stays on the source that last answered it, which holds its prompt cache. douane never uses a source you did not list.
+
+The answer names its source in the `x-douane-source` header, and the model's row in `/v1/models` lists the ones the calling client can reach in `sources`, with the smallest context and output limits of its sources. Chat requests lose DeepSeek's own `thinking` and `store` fields, which other hosts refuse: `thinking` switched off becomes `reasoning_effort: "none"`. When every source is out of quota, the refusal's `retry-after` is the first one back. The Models page switches an auto model off like any other. Auto models do not go through the Gemini API.
 
 ## Routing and quotas
 

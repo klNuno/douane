@@ -153,6 +153,13 @@ impl AppState {
             .unwrap_or((None, requested));
         let explicit = match prefix {
             Some(pool) => Some(pool),
+            // A misspelled or removed auto model must not reach the default pool.
+            None if requested
+                .split_once('/')
+                .is_some_and(|(prefix, _)| prefix == crate::settings::AUTO_ROUTE) =>
+            {
+                return Err("unknown auto model".into());
+            }
             // A saved Antigravity default names no pool outside the Gemini
             // API: a bare id there goes to whichever other pool serves it.
             None => {
@@ -261,6 +268,97 @@ impl AppState {
             .into_iter()
             .filter_map(|id| by_id.remove(&id))
             .collect()
+    }
+
+    /// The sources of an auto model that can serve `client` now, best first,
+    /// each with its accounts. The source that answered this conversation last
+    /// comes first, since its prompt cache holds it; then the configured order.
+    /// Accounts left with paid credits only come after every subscription, and
+    /// a source whose accounts all rest after a refusal comes last, the one
+    /// back soonest first. The time is the first moment a source left out for
+    /// its limits is back.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn auto_routes(
+        &self,
+        requested: &str,
+        sources: &[String],
+        session: Option<&str>,
+        client: Option<&crate::clients::Client>,
+        advance_rotation: bool,
+    ) -> Result<(Vec<AutoRoute>, Option<time::OffsetDateTime>), String> {
+        if self.config.read().await.disabled_models.contains(requested) {
+            return Err("model is disabled".into());
+        }
+        let last = session.and_then(|key| {
+            self.affinity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(requested, key)
+        });
+        let mut ordered: Vec<&String> = sources.iter().collect();
+        ordered.sort_by_key(|id| last.as_deref() != Some(id.as_str()));
+        let routes = self.accounts.routes().await;
+        let mut ready = Vec::new();
+        let mut paid = Vec::new();
+        let mut resting = Vec::new();
+        let mut back = None;
+        let mut refused = None;
+        for id in ordered {
+            // Without its route, the id would be looked up in every pool.
+            if !id.split_once('/').is_some_and(|(pool, _)| {
+                SubscriptionProvider::parse(pool).is_some() || routes.contains(pool)
+            }) {
+                continue;
+            }
+            // Only the source the request goes to advances its rotation.
+            let picked = self
+                .select_pool(
+                    id,
+                    None,
+                    session,
+                    client,
+                    None,
+                    false,
+                    advance_rotation && ready.is_empty(),
+                )
+                .await;
+            match picked {
+                Ok((model, accounts, rests)) => {
+                    let (credits, quota): (Vec<_>, Vec<_>) = accounts
+                        .into_iter()
+                        .partition(|(_, candidate)| candidate.credits_only && !rests);
+                    for (accounts, list) in [
+                        (quota, if rests { &mut resting } else { &mut ready }),
+                        (credits, &mut paid),
+                    ] {
+                        if !accounts.is_empty() {
+                            list.push(AutoRoute {
+                                id: id.clone(),
+                                model: model.clone(),
+                                accounts: accounts.into_iter().map(|(a, _)| a).collect(),
+                            });
+                        }
+                    }
+                }
+                // The first source back is the wait of the whole model; one
+                // that names no wait only matters when none does.
+                Err(message) => {
+                    let at =
+                        share_refusal_reset(&message).or_else(|| resting_refusal_until(&message));
+                    if refused.is_none() || at.is_some_and(|at| back.is_none_or(|old| at < old)) {
+                        refused = Some(message);
+                        back = at;
+                    }
+                }
+            }
+        }
+        resting.sort_by_key(|route| route.accounts[0].retry_at(&route.model));
+        ready.extend(paid);
+        ready.extend(resting);
+        if ready.is_empty() {
+            return Err(refused.unwrap_or_else(|| "no source of this model is connected".into()));
+        }
+        Ok((ready, back))
     }
 
     /// Socket reuse uses the same offered pool and client rules as a new request.
@@ -389,6 +487,14 @@ fn resting_refusal(until: time::OffsetDateTime) -> String {
 pub(crate) fn resting_refusal_until(message: &str) -> Option<time::OffsetDateTime> {
     let rest = message.strip_prefix(RESTING)?;
     crate::subscriptions::parse_timestamp(rest.split(';').next()?)
+}
+
+/// One source of an auto model: its configured id, the model its provider
+/// knows, and the accounts to try.
+pub(crate) struct AutoRoute {
+    pub id: String,
+    pub model: String,
+    pub accounts: Vec<AccountCredential>,
 }
 
 const SHARE_UNTIL: &str = " is used up until ";
