@@ -15,6 +15,41 @@ fn no_client_key_header_reaches_the_provider() {
     assert!(sent.values().all(|v| v != "dk_client"), "{sent:?}");
 }
 
+#[test]
+fn a_reminder_kept_in_place_does_not_change_who_started_a_copilot_turn() {
+    let call = json!({"id":"t1","type":"function","function":{"name":"read","arguments":"{}"}});
+    let user = json!([{"role":"user","content":"go"}, {"role":"system","content":"reminder"}]);
+    let tool = json!([{"role":"user","content":"go"},
+        {"role":"assistant","content":null,"tool_calls":[call]},
+        {"role":"tool","tool_call_id":"t1","content":"done"},
+        {"role":"system","content":"reminder"}]);
+    let mut asked = tool.clone();
+    asked[3] =
+        json!({"role":"user","content":"<system-reminder>\nx\n</system-reminder>\nmy question"});
+    for (messages, initiator) in [(user, "user"), (tool, "agent"), (asked, "user")] {
+        let chat = json!({"model":"m","messages":messages});
+        for wire in [Dialect::Messages, Dialect::Responses, Dialect::Chat] {
+            let sent = translate::request(&chat, Dialect::Chat, wire).unwrap();
+            assert_eq!(copilot_initiator(&sent, wire, false), initiator, "{sent}");
+        }
+    }
+    // Chat gives a text-only message its text as a string.
+    let reminder = "<system-reminder>\nx\n</system-reminder>";
+    for (last, initiator) in [(reminder, "agent"), ("my question", "user")] {
+        let messages = json!({"model":"m","max_tokens":9,"messages":[
+            {"role":"user","content":"go"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]},
+            {"role":"user","content":[{"type":"text","text":last}]}]});
+        let sent = translate::request(&messages, Dialect::Messages, Dialect::Chat).unwrap();
+        assert_eq!(
+            copilot_initiator(&sent, Dialect::Chat, false),
+            initiator,
+            "{sent}"
+        );
+    }
+}
+
 fn fixture_account(provider: SubscriptionProvider) -> AccountCredential {
     serde_json::from_value(json!({
         "id":"fixture-account", "name":"fixture", "provider":provider,

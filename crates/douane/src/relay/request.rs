@@ -20,9 +20,55 @@ pub(super) fn configured_dialect(value: &str) -> Option<Dialect> {
     }
 }
 
+/// Anthropic's own API, the only reader of Claude Code's billing line.
+fn anthropic_api(account: &AccountCredential, url: &str) -> bool {
+    account.provider == SubscriptionProvider::Claude
+        || reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("api.anthropic.com"))
+}
+
 /// Mistral's own API, where its Chat dialect departs from OpenAI's.
 pub(super) fn mistral_api(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("api.mistral.ai"))
+}
+
+/// APIs whose own reference documents `prompt_cache_key`. Another host may
+/// refuse a field it does not know.
+fn takes_cache_key(account: &AccountCredential, url: &str) -> bool {
+    match account.provider {
+        // Muse Code sends the field itself.
+        SubscriptionProvider::Meta => true,
+        SubscriptionProvider::OpenaiCompatible => reqwest::Url::parse(url).is_ok_and(|url| {
+            matches!(
+                url.host_str(),
+                Some("api.openai.com" | "api.mistral.ai" | "openrouter.ai" | "api.x.ai")
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// The header that keeps a conversation on one cache where the body field is
+/// not known to pass, unless the client already names its conversation.
+fn conversation_header(
+    provider: SubscriptionProvider,
+    native: bool,
+    incoming: &HeaderMap,
+) -> Option<&'static str> {
+    let (name, own): (_, &[&str]) = match provider {
+        SubscriptionProvider::Xai if !native => ("x-grok-conv-id", &["x-grok-conv-id"]),
+        // `upstream_headers` already fills it from the last three.
+        SubscriptionProvider::OpencodeGo => (
+            "x-opencode-session",
+            &[
+                "x-opencode-session",
+                "session_id",
+                "session-id",
+                "thread-id",
+            ],
+        ),
+        _ => return None,
+    };
+    (!own.iter().any(|key| incoming.contains_key(*key))).then_some(name)
 }
 
 pub(super) fn prepare_mistral_chat(url: &str, body: &mut Value) {
@@ -195,8 +241,16 @@ pub(super) fn copilot_wire(client: Dialect, endpoints: &[String]) -> Dialect {
 }
 
 /// Copilot bills a premium request for each turn its user starts; tool
-/// results and other follow-ups are the agent's own and say so.
-pub(crate) fn copilot_initiator(body: &Value, wire: Dialect) -> &'static str {
+/// results and other follow-ups are the agent's own and say so. A system
+/// message that translation left in place starts no turn: what precedes it does.
+pub(crate) fn copilot_initiator(body: &Value, wire: Dialect, native: bool) -> &'static str {
+    let late = |item: &Value| {
+        matches!(item["role"].as_str(), Some("system" | "developer"))
+            || translate::is_late_system(&item["content"])
+            || item["content"].as_array().is_some_and(|parts| {
+                !parts.is_empty() && parts.iter().all(translate::is_late_system)
+            })
+    };
     let user_turn = match wire {
         Dialect::Messages => body["messages"]
             .as_array()
@@ -205,19 +259,22 @@ pub(crate) fn copilot_initiator(body: &Value, wire: Dialect) -> &'static str {
                 last["role"] == "user"
                     && (last["content"].is_string()
                         || last["content"].as_array().is_some_and(|parts| {
-                            parts.iter().any(|part| part["type"] != "tool_result")
+                            parts.iter().any(|part| {
+                                part["type"] != "tool_result"
+                                    && (native || !translate::is_late_system(part))
+                            })
                         }))
             }),
         Dialect::Responses => {
             body["input"].is_string()
                 || body["input"]
                     .as_array()
-                    .and_then(|items| items.last())
+                    .and_then(|items| items.iter().rev().find(|item| native || !late(item)))
                     .is_some_and(|last| last["role"] == "user")
         }
         _ => body["messages"]
             .as_array()
-            .and_then(|messages| messages.last())
+            .and_then(|items| items.iter().rev().find(|item| native || !late(item)))
             .is_some_and(|last| last["role"] == "user"),
     };
     if user_turn { "user" } else { "agent" }
@@ -1064,6 +1121,25 @@ impl RelayRequest {
                 }
             }
         }
+        // Translation already drops it.
+        if native && to == Dialect::Messages && !anthropic_api(account, &url) {
+            translated = translate::without_anthropic_billing(&translated);
+            if translated["system"].as_array().is_some_and(Vec::is_empty) {
+                translated.as_object_mut().map(|body| body.remove("system"));
+            }
+        }
+        if !native && to == Dialect::Messages && crate::cache_markers::accepted(account, &url) {
+            crate::cache_markers::apply(&mut translated, value, from);
+        }
+        // The client's format had no place for a cache key; its session does.
+        if !native
+            && matches!(to, Dialect::Chat | Dialect::Responses)
+            && takes_cache_key(account, &url)
+            && translated.get("prompt_cache_key").is_none()
+            && let Some(key) = session
+        {
+            translated["prompt_cache_key"] = json!(key);
+        }
         if to == Dialect::Gemini {
             if stream {
                 url = url.replace(":generateContent", ":streamGenerateContent?alt=sse");
@@ -1077,10 +1153,15 @@ impl RelayRequest {
         }
         // Headers that depend on the request itself, not on the account.
         let mut request_headers = HeaderMap::new();
+        if let Some(name) = conversation_header(account.provider, native, headers)
+            && let Some(id) = session.as_deref().and_then(|s| s.parse().ok())
+        {
+            request_headers.insert(name, id);
+        }
         if account.provider == SubscriptionProvider::Copilot {
             request_headers.insert(
                 "x-initiator",
-                header::HeaderValue::from_static(copilot_initiator(&translated, to)),
+                header::HeaderValue::from_static(copilot_initiator(&translated, to, native)),
             );
             if copilot_vision(&translated, to) {
                 request_headers.insert(

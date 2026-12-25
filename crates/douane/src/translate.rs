@@ -45,8 +45,9 @@ fn request_to_chat(body: &Value, from: Dialect) -> Result<Value, String> {
 /// Claude Code opens its system prompt with an `x-anthropic-billing-header:`
 /// line meant for Anthropic's billing alone. Other providers have no use for
 /// it, and Google refuses any request carrying it with a bare 429
-/// RESOURCE_EXHAUSTED, which looks like an exhausted quota.
-fn without_anthropic_billing(body: &Value) -> Value {
+/// RESOURCE_EXHAUSTED, which looks like an exhausted quota. A value in it that
+/// changes with each request would also break their prompt cache from the start.
+pub(crate) fn without_anthropic_billing(body: &Value) -> Value {
     const BILLING: &str = "x-anthropic-billing-header:";
     let strip = |text: &str| -> Option<String> {
         if !text.trim_start().starts_with(BILLING) {
@@ -101,6 +102,26 @@ fn text(content: &Value) -> String {
                 .join("\n")
         })
         .unwrap_or_default()
+}
+
+const LATE_SYSTEM: (&str, &str) = ("<system-reminder>\n", "\n</system-reminder>");
+
+/// A system message met once the conversation has started. Joined to the
+/// opening ones, it would rewrite the start of every later request, the part a
+/// provider caches. It keeps its place instead: as marked user text in the
+/// formats that have no role for it there.
+fn late_system(content: &Value) -> Option<String> {
+    let text = text(content);
+    let (open, close) = LATE_SYSTEM;
+    (!text.is_empty()).then(|| format!("{open}{text}{close}"))
+}
+
+/// For a content part, or a message's whole content when it is a string.
+pub(crate) fn is_late_system(part: &Value) -> bool {
+    part["text"]
+        .as_str()
+        .or(part.as_str())
+        .is_some_and(|text| text.starts_with(LATE_SYSTEM.0) && text.ends_with(LATE_SYSTEM.1))
 }
 
 /// Names of the freeform (`custom`) tools a Responses request declares. Other
@@ -243,12 +264,34 @@ fn responses_to_chat(body: &Value) -> Result<Value, String> {
 fn chat_to_responses(body: &Value) -> Result<Value, String> {
     let mut input = vec![];
     let mut instructions = vec![];
+    // OpenAI never caches `instructions` from GPT-6.2 on, and advises opening
+    // `input` with a developer message. Other models keep the field.
+    let gpt = body["model"].as_str().is_some_and(|model| {
+        model
+            .rsplit('/')
+            .next()
+            .is_some_and(|m| m.starts_with("gpt-") && !m.starts_with("gpt-oss"))
+    });
+    let mut started = false;
     for m in body["messages"]
         .as_array()
         .ok_or("messages must be an array")?
     {
-        match m["role"].as_str().unwrap_or("user") {
-            "system"|"developer"=>instructions.push(text(&m["content"])),
+        let role = m["role"].as_str().unwrap_or("user");
+        if matches!(role, "system" | "developer") {
+            let words = text(&m["content"]);
+            if !started && !gpt {
+                instructions.push(words);
+            } else if !gpt {
+                // Another provider's Responses API may not know the developer role.
+                input.extend(late_system(&m["content"]).map(|text| json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})));
+            } else if !words.is_empty() {
+                input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":words}]}));
+            }
+            continue;
+        }
+        started = true;
+        match role {
             "tool"=>input.push(json!({"type":"function_call_output","call_id":m["tool_call_id"],"output":if m["content"].is_string(){m["content"].clone()}else{json!(text(&m["content"]))}})),
             role=>{
                 if !m["content"].is_null(){
@@ -315,17 +358,23 @@ fn chat_to_responses(body: &Value) -> Result<Value, String> {
 fn chat_to_messages(body: &Value) -> Result<Value, String> {
     let mut system = vec![];
     let mut messages: Vec<Value> = vec![];
+    let mut started = false;
     for m in body["messages"]
         .as_array()
         .ok_or("messages must be an array")?
     {
         let role = m["role"].as_str().unwrap_or("user");
-        if matches!(role, "system" | "developer") {
+        let late = matches!(role, "system" | "developer");
+        if late && !started {
             system.push(text(&m["content"]));
             continue;
         }
+        started = true;
         let mut content = vec![];
-        if role == "tool" {
+        if late {
+            content
+                .extend(late_system(&m["content"]).map(|text| json!({"type":"text","text":text})));
+        } else if role == "tool" {
             content.push(json!({"type":"tool_result","tool_use_id":m["tool_call_id"],"content":text(&m["content"])}));
         } else {
             if let Some(s) = m["content"].as_str() {
@@ -373,7 +422,17 @@ fn chat_to_messages(body: &Value) -> Result<Value, String> {
         };
         if !content.is_empty() {
             if let Some(previous) = messages.last_mut().filter(|p| p["role"] == target_role) {
-                previous["content"].as_array_mut().unwrap().extend(content);
+                let blocks = previous["content"].as_array_mut().unwrap();
+                // Tool results open their turn, or the Messages API refuses it.
+                let at = if role == "tool" {
+                    blocks
+                        .iter()
+                        .take_while(|b| b["type"] == "tool_result")
+                        .count()
+                } else {
+                    blocks.len()
+                };
+                blocks.splice(at..at, content);
             } else {
                 messages.push(json!({"role":target_role,"content":content}));
             }
@@ -409,17 +468,22 @@ fn chat_to_gemini(body: &Value) -> Result<Value, String> {
     let mut contents: Vec<Value> = vec![];
     let mut system = vec![];
     let mut call_names = BTreeMap::new();
+    let mut started = false;
     for m in body["messages"]
         .as_array()
         .ok_or("messages must be an array")?
     {
         let role = m["role"].as_str().unwrap_or("user");
-        if matches!(role, "system" | "developer") {
+        let late = matches!(role, "system" | "developer");
+        if late && !started {
             system.push(json!({"text":text(&m["content"])}));
             continue;
         }
+        started = true;
         let mut parts = vec![];
-        if role == "tool" {
+        if late {
+            parts.extend(late_system(&m["content"]).map(|text| json!({"text":text})));
+        } else if role == "tool" {
             let id = m["tool_call_id"].as_str().unwrap_or("");
             let name = call_names
                 .get(id)
@@ -479,8 +543,19 @@ fn chat_to_gemini(body: &Value) -> Result<Value, String> {
                     .unwrap()
                     .extend(parts);
             } else {
-                contents
-                    .push(json!({"role":if role=="assistant"{"model"}else{"user"},"parts":parts}));
+                let turn = json!({"role":if role=="assistant"{"model"}else{"user"},"parts":parts});
+                // Gemini refuses a function response that does not follow its call.
+                let late = |c: &&Value| {
+                    c["parts"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().all(is_late_system))
+                };
+                let after = if role == "tool" {
+                    contents.iter().rev().take_while(late).count()
+                } else {
+                    0
+                };
+                contents.insert(contents.len() - after, turn);
             }
         }
     }
