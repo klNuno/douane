@@ -37,6 +37,11 @@ async fn answer(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
+    // Meta serves only the models of its own catalog.
+    if uri.path() == "/muse-code/models" {
+        return Json(json!({"data":[{"id":"m","metadata":{"muse-code":{"name":"M"}}}]}))
+            .into_response();
+    }
     if method == Method::GET {
         return Json(json!({"data":[]})).into_response();
     }
@@ -160,7 +165,7 @@ impl Route {
             .unwrap();
         let status = response.status();
         let text = response.text().await.unwrap();
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(status.is_success(), "{}: {status}: {text}", body["model"]);
         let mut seen = self.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         seen.pop().unwrap()
@@ -321,4 +326,68 @@ fn a_reminder_among_parallel_tool_results_comes_after_them() {
         .map(|block| &block["type"])
         .collect();
     assert_eq!(kinds, ["tool_result", "tool_result", "text"]);
+}
+
+#[tokio::test]
+async fn a_translated_conversation_carries_a_stable_cache_key() {
+    for (account, host, header) in [
+        (custom("chat", "m"), "api.mistral.ai", None),
+        (custom("chat", "m"), "openrouter.ai", None),
+        (custom("responses", "m"), "api.openai.com", None),
+        (custom("responses", "m"), "api.x.ai", None),
+        (custom("chat", "m"), "api.grok.com", None),
+        (subscription("meta", "m"), "localhost", None),
+        (
+            subscription("xai", "m"),
+            "grok.example.test",
+            Some("x-grok-conv-id"),
+        ),
+        (
+            subscription("opencode_go", "m"),
+            "go.example.test",
+            Some("x-opencode-session"),
+        ),
+        (
+            subscription("opencode_go", "muse-m"),
+            "go.example.test",
+            Some("x-opencode-session"),
+        ),
+    ] {
+        let prefix = match account["type"].as_str().unwrap() {
+            "openai_compatible" => "custom",
+            provider => provider,
+        }
+        .to_owned();
+        let model = format!("{prefix}/{}", account["models"][0].as_str().unwrap());
+        let route = Route::new(account, host).await;
+        let mut keys = vec![];
+        for turn in [1, 2] {
+            let sent = route.send("/v1/messages", &claude_code(&model, turn)).await;
+            keys.push(match header {
+                Some(name) => {
+                    assert!(sent.body.get("prompt_cache_key").is_none(), "{host}");
+                    sent.headers.get(name).map(|v| v.to_str().unwrap().into())
+                }
+                None => sent.body["prompt_cache_key"].as_str().map(str::to_owned),
+            });
+        }
+        let key = keys[0].clone().unwrap_or_else(|| panic!("no key: {host}"));
+        assert_eq!(keys[1].as_ref(), Some(&key), "{host}");
+        // Only the hash leaves, within the 64 characters OpenAI takes.
+        assert!(key.len() == 64 && !key.contains("conv-1"), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_cache_key_is_never_replaced_nor_sent_to_an_unknown_host() {
+    let route = Route::new(custom("chat", "m"), "api.mistral.ai").await;
+    let mut body = json!({"model":"custom/m","messages":[{"role":"user","content":"hi"}],
+        "prompt_cache_key":"client-key"});
+    let sent = route.send("/v1/chat/completions", &body).await.body;
+    assert_eq!(sent["prompt_cache_key"], "client-key");
+
+    let route = Route::new(custom("chat", "m"), "strict.example.test").await;
+    body.as_object_mut().unwrap().remove("prompt_cache_key");
+    let sent = route.send("/v1/chat/completions", &body).await.body;
+    assert!(sent.get("prompt_cache_key").is_none(), "{sent}");
 }

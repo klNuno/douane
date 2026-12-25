@@ -25,6 +25,52 @@ pub(super) fn mistral_api(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("api.mistral.ai"))
 }
 
+/// APIs whose own reference documents `prompt_cache_key`. Another host may
+/// refuse a field it does not know.
+fn takes_cache_key(account: &AccountCredential, url: &str) -> bool {
+    match account.provider {
+        // Muse Code sends the field itself.
+        SubscriptionProvider::Meta => true,
+        SubscriptionProvider::OpenaiCompatible => reqwest::Url::parse(url).is_ok_and(|url| {
+            matches!(
+                url.host_str(),
+                Some(
+                    "api.openai.com"
+                        | "api.mistral.ai"
+                        | "openrouter.ai"
+                        | "api.x.ai"
+                        | "api.grok.com"
+                )
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// The header that keeps a conversation on one cache where the body field is
+/// not known to pass, unless the client already names its conversation.
+fn conversation_header(
+    provider: SubscriptionProvider,
+    native: bool,
+    incoming: &HeaderMap,
+) -> Option<&'static str> {
+    let (name, own): (_, &[&str]) = match provider {
+        SubscriptionProvider::Xai if !native => ("x-grok-conv-id", &["x-grok-conv-id"]),
+        // `upstream_headers` already fills it from the last three.
+        SubscriptionProvider::OpencodeGo => (
+            "x-opencode-session",
+            &[
+                "x-opencode-session",
+                "session_id",
+                "session-id",
+                "thread-id",
+            ],
+        ),
+        _ => return None,
+    };
+    (!own.iter().any(|key| incoming.contains_key(*key))).then_some(name)
+}
+
 pub(super) fn prepare_mistral_chat(url: &str, body: &mut Value) {
     if !mistral_api(url) {
         return;
@@ -895,6 +941,15 @@ impl RelayRequest {
                 }
             }
         }
+        // The client's format had no place for a cache key; its session does.
+        if !native
+            && matches!(to, Dialect::Chat | Dialect::Responses)
+            && takes_cache_key(account, &url)
+            && translated.get("prompt_cache_key").is_none()
+            && let Some(key) = session
+        {
+            translated["prompt_cache_key"] = json!(key);
+        }
         if to == Dialect::Gemini {
             if stream {
                 url = url.replace(":generateContent", ":streamGenerateContent?alt=sse");
@@ -908,6 +963,11 @@ impl RelayRequest {
         }
         // Headers that depend on the request itself, not on the account.
         let mut request_headers = HeaderMap::new();
+        if let Some(name) = conversation_header(account.provider, native, headers)
+            && let Some(id) = session.as_deref().and_then(|s| s.parse().ok())
+        {
+            request_headers.insert(name, id);
+        }
         if account.provider == SubscriptionProvider::Copilot {
             request_headers.insert(
                 "x-initiator",
