@@ -20,6 +20,12 @@ pub(super) fn configured_dialect(value: &str) -> Option<Dialect> {
     }
 }
 
+/// Anthropic's own API, the only reader of Claude Code's billing line.
+fn anthropic_api(account: &AccountCredential, url: &str) -> bool {
+    account.provider == SubscriptionProvider::Claude
+        || reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("api.anthropic.com"))
+}
+
 /// Mistral's own API, where its Chat dialect departs from OpenAI's.
 pub(super) fn mistral_api(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("api.mistral.ai"))
@@ -939,6 +945,13 @@ impl RelayRequest {
                 if let Some(key) = session {
                     translated["prompt_cache_key"] = json!(key);
                 }
+            }
+        }
+        // Translation already drops it.
+        if native && to == Dialect::Messages && !anthropic_api(account, &url) {
+            translated = translate::without_anthropic_billing(&translated);
+            if translated["system"].as_array().is_some_and(Vec::is_empty) {
+                translated.as_object_mut().map(|body| body.remove("system"));
             }
         }
         if !native && to == Dialect::Messages && crate::cache_markers::accepted(account, &url) {

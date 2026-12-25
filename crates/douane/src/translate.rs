@@ -45,8 +45,9 @@ fn request_to_chat(body: &Value, from: Dialect) -> Result<Value, String> {
 /// Claude Code opens its system prompt with an `x-anthropic-billing-header:`
 /// line meant for Anthropic's billing alone. Other providers have no use for
 /// it, and Google refuses any request carrying it with a bare 429
-/// RESOURCE_EXHAUSTED, which looks like an exhausted quota.
-fn without_anthropic_billing(body: &Value) -> Value {
+/// RESOURCE_EXHAUSTED, which looks like an exhausted quota. A value in it that
+/// changes with each request would also break their prompt cache from the start.
+pub(crate) fn without_anthropic_billing(body: &Value) -> Value {
     const BILLING: &str = "x-anthropic-billing-header:";
     let strip = |text: &str| -> Option<String> {
         if !text.trim_start().starts_with(BILLING) {

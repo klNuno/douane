@@ -508,3 +508,34 @@ async fn images_past_the_limit_leave_in_blocks() {
     }
     assert_eq!(rewrites, [21, 32]);
 }
+
+#[tokio::test]
+async fn the_billing_line_of_claude_code_stays_with_anthropic() {
+    for (account, model) in [
+        (custom("messages", "m"), "custom/m"),
+        (subscription("kimi", "m"), "kimi/m"),
+    ] {
+        let route = Route::new(account, "messages.example.test").await;
+        let mut systems = vec![];
+        for cch in ["aaaaa", "bbbbb"] {
+            let mut body = claude_code(model, 2);
+            let rules = json!({"type":"text","text":RULES,"cache_control":{"type":"ephemeral"}});
+            body["system"] = json!([
+                {"type":"text","text":format!("x-anthropic-billing-header: cc_version=2.1.0; cch={cch};")},
+                rules]);
+            let mut sent = route.send("/v1/messages", &body).await.body;
+            systems.push(sent["system"].take());
+            // Nothing else of a native request changes.
+            body["system"] = Value::Null;
+            body["model"] = json!("m");
+            assert_eq!(sent, body);
+        }
+        assert_eq!(systems[0], systems[1], "{model}");
+        assert_eq!(systems[0][0]["text"], RULES);
+        // A system prompt made of that line alone leaves no empty list.
+        let mut body = claude_code(model, 1);
+        body["system"] = json!([{"type":"text","text":"x-anthropic-billing-header: cch=aaaaa;"}]);
+        let sent = route.send("/v1/messages", &body).await.body;
+        assert!(sent.get("system").is_none(), "{sent}");
+    }
+}
