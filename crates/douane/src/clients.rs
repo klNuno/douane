@@ -464,15 +464,44 @@ fn readings(snapshot: &QuotaSnapshot) -> Vec<Reading> {
 
 /// What a call costs relative to another on the same account: Anthropic's
 /// price ratios between fresh input, cache writes, cache reads and output.
-/// `input_tokens` counts cache reads and writes, as the ledger stores it.
-pub fn call_weight(call: &crate::ledger::Call) -> f64 {
+/// A five-minute write is listed at 1.25, but Claude's quota was measured to
+/// count it about 1.8 times (Opus 5.6, 2026-12). `input_tokens` counts cache
+/// reads and writes, as the ledger stores it; `hour_writes` is the part of the
+/// writes kept for an hour, not five minutes.
+pub fn call_weight(call: &crate::ledger::Call, hour_writes: u64) -> f64 {
     let fresh = call
         .input_tokens
         .saturating_sub(call.cache_read_tokens + call.cache_write_tokens);
+    let hour_writes = hour_writes.min(call.cache_write_tokens);
     fresh as f64
-        + 1.25 * call.cache_write_tokens as f64
-        + 0.1 * call.cache_read_tokens as f64
+        + 1.8 * (call.cache_write_tokens - hour_writes) as f64
+        + 2.0 * hour_writes as f64
+        + cache_read_price(&call.model) * call.cache_read_tokens as f64
         + 5.0 * call.output_tokens as f64
+}
+
+/// The price of a cache read against fresh input: a tenth, except on the
+/// models Anthropic lists lower.
+fn cache_read_price(model: &str) -> f64 {
+    // `claude-fable-5-20260401` is a dated Fable 5, not Fable 5.2.
+    let is = |name: &&str| {
+        model
+            .split_once(name)
+            .is_some_and(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    if ["fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"]
+        .iter()
+        .any(is)
+    {
+        0.025
+    } else if ["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"]
+        .iter()
+        .any(is)
+    {
+        0.05
+    } else {
+        0.1
+    }
 }
 
 pub fn key_hash(key: &str) -> String {

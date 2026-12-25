@@ -42,6 +42,8 @@ pub(crate) struct CallGuard {
     pub start: Instant,
     ledger: Arc<Ledger>,
     uncached_input: Option<u64>,
+    /// The cache writes kept for an hour, which cost more than the others.
+    hour_writes: u64,
     clients: Option<(Arc<crate::clients::Clients>, u64)>,
     /// Whether the call spends the account's allowance, and so the shares.
     metered: bool,
@@ -65,6 +67,7 @@ impl CallGuard {
             start: Instant::now(),
             ledger,
             uncached_input: None,
+            hour_writes: 0,
             clients: None,
             metered: !account.unmetered(model),
         }
@@ -135,6 +138,10 @@ impl CallGuard {
             self.call.cache_write_tokens = u["cache_creation_input_tokens"]
                 .as_u64()
                 .unwrap_or(self.call.cache_write_tokens);
+            self.hour_writes = u
+                .pointer("/cache_creation/ephemeral_1h_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.hour_writes);
             // Anthropic input_tokens excludes cache reads/writes; other dialects include them.
             if u.get("cache_read_input_tokens").is_some()
                 || u.get("cache_creation_input_tokens").is_some()
@@ -177,7 +184,10 @@ impl Drop for CallGuard {
         }
         self.call.latency_ms = self.start.elapsed().as_millis() as u64;
         if let Some((clients, ticket)) = &self.clients {
-            clients.call_finished(*ticket, crate::clients::call_weight(&self.call));
+            clients.call_finished(
+                *ticket,
+                crate::clients::call_weight(&self.call, self.hour_writes),
+            );
         }
         self.ledger.record(std::mem::take(&mut self.call));
     }

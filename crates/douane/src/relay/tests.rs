@@ -173,6 +173,79 @@ fn google_refusal_keeps_the_longest_explicit_delay_in_any_order() {
 }
 
 #[tokio::test]
+async fn calls_that_cost_the_same_in_cache_share_a_rise_equally() {
+    let ledger = Ledger::open(std::path::Path::new(":memory:")).unwrap();
+    let account = fixture_account(SubscriptionProvider::Claude);
+    let directory = tempfile::TempDir::new().unwrap();
+    let clients = Arc::new(crate::clients::Clients::open(directory.path()).unwrap());
+    let now = 2_000_000_000;
+    let reading = |used: f64| crate::subscriptions::QuotaSnapshot {
+        account_id: account.id.clone(),
+        provider: account.provider,
+        windows: vec![crate::subscriptions::QuotaWindow {
+            id: "weekly".into(),
+            label: "Weekly".into(),
+            remaining_percent: Some(100.0 - used),
+            reset_at: Some("2033-05-20T00:00:00Z".into()),
+            used: None,
+            limit: None,
+        }],
+        updated_at: crate::subscriptions::now(),
+        error: None,
+        subscription: None,
+        credits: vec![],
+        verification_required: false,
+        verification_available: false,
+    };
+    clients.observe(&reading(0.0), now);
+    // Each call uses as much quota as 9,000 fresh input tokens.
+    let hour = json!({"cache_creation_input_tokens":4500,"cache_creation":{
+        "ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":4500}});
+    let both = json!({"cache_creation_input_tokens":4750,"cache_creation":{
+        "ephemeral_5m_input_tokens":2500,"ephemeral_1h_input_tokens":2250}});
+    let minutes = json!({"cache_creation_input_tokens":5000});
+    let read = |tokens: u64| json!({"cache_read_input_tokens":tokens});
+    let calls = [
+        ("claude-opus-5-6", hour),
+        ("claude-opus-5-6", both),
+        ("claude-opus-5-6", minutes),
+        ("claude-opus-5-6", read(180_000)),
+        ("claude-sonnet-5-5", read(180_000)),
+        ("claude-fable-5-2", read(360_000)),
+        ("claude-fable-5-20260401", read(90_000)),
+        ("claude-haiku-5-5", read(90_000)),
+    ];
+    for (i, (model, mut usage)) in calls.into_iter().enumerate() {
+        let (client, _) = clients
+            .create(crate::clients::ClientPatch {
+                name: Some(format!("{i} {model}")),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut call =
+            CallGuard::new(ledger.clone(), &account, model).for_client(&clients, Some(&client));
+        usage["input_tokens"] = json!(0);
+        call.observe(&json!({"type":"message_start","message":{"usage":usage}}));
+        // The last event repeats the totals without the lifetimes.
+        usage.as_object_mut().unwrap().remove("cache_creation");
+        call.observe(&json!({"type":"message_delta","usage":usage}));
+        call.observe(&json!({"type":"message_stop"}));
+    }
+    clients.observe(&reading(16.0), now + 60);
+    let report = clients.usage_report(now + 60);
+    let points: Vec<(String, f64)> = clients
+        .list()
+        .iter()
+        .map(|c| (c.name.clone(), report[0].clients[&c.id]))
+        .collect();
+    assert_eq!(points.len(), 8);
+    assert!(
+        points.iter().all(|(_, p)| (p - 2.0).abs() < 1e-9),
+        "{points:?}"
+    );
+}
+
+#[tokio::test]
 async fn codex_input_total_already_includes_cache_reads_and_is_not_added_again() {
     let ledger = Ledger::open(std::path::Path::new(":memory:")).unwrap();
     let account = fixture_account(SubscriptionProvider::Codex);
