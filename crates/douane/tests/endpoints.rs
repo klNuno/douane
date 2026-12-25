@@ -1411,7 +1411,7 @@ fn image_session(images: usize) -> Value {
 }
 
 #[tokio::test]
-async fn a_session_past_twenty_images_reaches_mistral_with_the_newest_twenty() {
+async fn a_session_past_twenty_images_reaches_mistral_with_the_newest_ten() {
     let (server, seen) = mistral_images().await;
     let gateway = Gateway::new(&[endpoint("mistral", &server.url, "key-mistral")]).await;
     let (status, body) = gateway.post("/v1/messages", image_session(21)).await;
@@ -1419,17 +1419,14 @@ async fn a_session_past_twenty_images_reaches_mistral_with_the_newest_twenty() {
     assert_eq!(body["content"], json!([{"type":"text","text":"seen"}]));
     let sent = seen.seen.lock().unwrap().last().unwrap().body.clone();
     let images = chat_parts(&sent, "image_url");
-    assert_eq!(images.len(), 20);
-    assert_eq!(images[0]["image_url"]["url"], "data:image/png;base64,png1");
-    assert_eq!(
-        images[19]["image_url"]["url"],
-        "data:image/png;base64,png20"
-    );
+    assert_eq!(images.len(), 10);
+    assert_eq!(images[0]["image_url"]["url"], "data:image/png;base64,png11");
+    assert_eq!(images[9]["image_url"]["url"], "data:image/png;base64,png20");
     let omitted: Vec<Value> = chat_parts(&sent, "text")
         .into_iter()
         .filter(|p| p["text"] == "[image omitted: upstream image limit]")
         .collect();
-    assert_eq!(omitted.len(), 1);
+    assert_eq!(omitted.len(), 11);
     // The placeholder replaces the first tool's image, after its caption.
     let first = sent["messages"]
         .as_array()
@@ -1494,7 +1491,7 @@ async fn an_endpoint_image_limit_is_set_reset_and_bounded() {
     let (status, _) = gateway.post("/v1/messages", image_session(3)).await;
     assert_eq!(status, 200);
     let sent = seen.seen.lock().unwrap().last().unwrap().body.clone();
-    assert_eq!(chat_parts(&sent, "image_url").len(), 2);
+    assert_eq!(chat_parts(&sent, "image_url").len(), 1);
     assert_eq!(
         patch(json!({"image_limit":null})).await.unwrap().status(),
         200

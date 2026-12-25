@@ -16,19 +16,26 @@ pub const DEFAULT_LIMIT: u32 = 20;
 /// What stands in for an image the endpoint cannot take.
 pub const OMITTED: &str = "[image omitted: upstream image limit]";
 
-/// Keeps the newest `limit` image parts of a Chat Completions request and
-/// replaces each older one with an [`OMITTED`] text part, in place. Returns
-/// how many were replaced; a request within the limit is left untouched.
+/// Replaces the oldest image parts of a Chat Completions request with an
+/// [`OMITTED`] text part, in place, until at most `limit` are left. Returns how
+/// many were replaced; a request within the limit is left untouched.
+///
+/// They leave in blocks of just over half the limit. One at a time, each new
+/// image would change an old message, and the provider would read the whole
+/// conversation again without its cache. The count depends on the number of
+/// images alone, so it holds from one turn to the next.
 pub fn cap(request: &mut Value, limit: u32) -> usize {
     let Some(messages) = request.get_mut("messages").and_then(Value::as_array_mut) else {
         return 0;
     };
-    let excess = images(messages).count().saturating_sub(limit as usize);
+    let limit = limit as usize;
+    let excess = images(messages).count().saturating_sub(limit);
+    let omitted = excess.next_multiple_of(limit / 2 + 1);
     // Message order is conversation order: the first images are the oldest.
-    for part in images(messages).take(excess) {
+    for part in images(messages).take(omitted) {
         *part = json!({"type": "text", "text": OMITTED});
     }
-    excess
+    omitted
 }
 
 /// Every image part of a Chat message list, oldest first.
@@ -76,20 +83,20 @@ mod tests {
     }
 
     #[test]
-    fn twenty_one_images_keep_the_newest_twenty_and_a_placeholder_for_the_first() {
+    fn twenty_one_images_keep_the_newest_ten_and_placeholders_for_the_others() {
         let mut request = session(21);
-        assert_eq!(cap(&mut request, 20), 1);
+        assert_eq!(cap(&mut request, 20), 11);
         let kept = images(&request);
-        assert_eq!(kept.len(), 20);
-        assert_eq!(kept[0], "data:image/png;base64,1");
-        assert_eq!(kept[19], "data:image/png;base64,20");
+        assert_eq!(kept.len(), 10);
+        assert_eq!(kept[0], "data:image/png;base64,11");
+        assert_eq!(kept[9], "data:image/png;base64,20");
         // The placeholder sits exactly where the oldest image was.
         assert_eq!(
             request["messages"][3]["content"],
             json!([{"type":"text","text":"Image returned by tool call t0:"},
                    {"type":"text","text":OMITTED}])
         );
-        assert_eq!(request["messages"][6]["content"][1], image(1));
+        assert_eq!(request["messages"][36]["content"][1], image(11));
     }
 
     #[test]
@@ -112,6 +119,20 @@ mod tests {
         assert_eq!(request, before);
         let mut plain = json!({"messages":[{"role":"user","content":"hi"}]});
         assert_eq!(cap(&mut plain, 0), 0);
+    }
+
+    #[test]
+    fn no_count_of_images_passes_the_limit() {
+        for limit in 0..8 {
+            for count in 0..40 {
+                let mut request = session(count);
+                let omitted = cap(&mut request, limit);
+                let kept = images(&request).len();
+                assert_eq!(kept + omitted, count);
+                assert!(kept <= limit as usize, "{count} images, limit {limit}");
+                assert!(limit == 0 || count == 0 || kept > 0);
+            }
+        }
     }
 
     #[test]

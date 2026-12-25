@@ -483,3 +483,28 @@ async fn a_chat_clients_own_markers_win() {
     assert_eq!(markers(&sent["messages"]), 3);
     assert_eq!(markers(&sent["tools"]), 0);
 }
+
+#[tokio::test]
+async fn images_past_the_limit_leave_in_blocks() {
+    let route = Route::new(custom("chat", "m"), "images.example.test").await;
+    let mut messages = vec![json!({"role":"user","content":"look"})];
+    let mut previous: Option<Value> = None;
+    let mut rewrites = vec![];
+    for n in 1..=32 {
+        messages.push(json!({"role":"assistant","content":"next"}));
+        messages.push(json!({"role":"user","content":[
+            {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{n}")}}]}));
+        let sent = route
+            .send(
+                "/v1/chat/completions",
+                &json!({"model":"custom/m","messages":messages}),
+            )
+            .await
+            .body;
+        if previous.is_some_and(|p| !starts_with(&sent["messages"], &p["messages"])) {
+            rewrites.push(n);
+        }
+        previous = Some(sent);
+    }
+    assert_eq!(rewrites, [21, 32]);
+}
