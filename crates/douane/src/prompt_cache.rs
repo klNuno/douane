@@ -160,14 +160,16 @@ impl PromptCache {
             }
         }
         self.prefixes.remove(prefix);
-        let used: usize = self
-            .prefixes
-            .values()
-            .filter_map(|held| held.replay.as_ref())
-            .map(|replay| replay.body.len())
-            .sum();
         let replay = replay
-            .filter(|replay| used + replay.body.len() <= REPLAY_MEMORY)
+            .filter(|replay| {
+                let used: usize = self
+                    .prefixes
+                    .values()
+                    .filter_map(|held| held.replay.as_ref())
+                    .map(|replay| replay.body.len())
+                    .sum();
+                used + replay.body.len() <= REPLAY_MEMORY
+            })
             .map(Arc::new);
         self.turns += 1;
         let turn = self.turns;

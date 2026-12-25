@@ -20,7 +20,7 @@ pub enum Strategy {
 pub struct Candidate {
     pub id: String,
     pub remaining_percent: Option<f64>,
-    /// What the fullest window leaves, the five-hour one included.
+    /// The least left in any window, the five-hour one included.
     pub lowest_percent: Option<f64>,
     pub weekly_reset: Option<i64>,
     /// Subscription windows are empty but the provider bills usage credits.
