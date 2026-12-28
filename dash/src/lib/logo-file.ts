@@ -2,8 +2,8 @@
 const LIMIT = 48 * 1024;
 /** The longest side of one a client unfolds. */
 const LARGEST = 2048;
-/** Clients draw a logo at 24 points at most, on screens of up to 3 pixels a point. */
-const SIDE = 96;
+/** Clients draw a logo at 24 points at most, on screens of up to 3 pixels a point. A PNG this small is under LIMIT whatever it shows. */
+const SIDE = 88;
 
 /** An image file as the server takes it: itself when it fits, else drawn small as a PNG. Throws when it is no image. */
 export async function logoFromFile(file: File): Promise<string> {
