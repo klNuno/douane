@@ -99,7 +99,7 @@ test('a budget in any ISO currency reads as money', async () => {
 const autoCatalog = [
   { id: 'one/flash', provider: 'openai_compatible', route: 'one', name: 'Flash One', enabled: true },
   { id: 'one/spare', provider: 'openai_compatible', route: 'one', name: 'Spare', enabled: false },
-  { id: 'auto/quick', provider: 'claude', route: 'auto', name: 'Quick', enabled: true }
+  { id: 'auto/quick', provider: 'claude', route: 'auto', name: 'Quick', context_length: 9000, enabled: true }
 ];
 async function modelsPage(autos) {
   const { default: ModelsView } = await server.ssrLoadModule('/src/lib/components/models-view.svelte');
@@ -119,6 +119,13 @@ test('the last source of an auto model cannot be removed, and a repeated one sti
   const removable = html => (html.match(/<button[^>]*aria-label="Remove [^>]*>/g) ?? []).map(button => !/ disabled/.test(button));
   assert.deepEqual(removable(await modelsPage([{ id: 'quick', name: null, models: ['one/flash'] }])), [false]);
   assert.deepEqual(removable(await modelsPage([{ id: 'quick', name: null, models: ['one/flash', 'one/flash'] }])), [true, true]);
+});
+test('an auto model shows the context limit of its catalog row', async () => {
+  assert.match(await modelsPage([{ id: 'quick', name: null, models: ['one/flash'] }]), /class="auto-id[^"]*">.*Context 9,000/s);
+});
+test('no auto model can be created before the existing ones are read', async () => {
+  assert.doesNotMatch(await modelsPage(undefined), /New auto model/);
+  assert.match(await modelsPage([]), /New auto model/);
 });
 test('an auto model is saved whole under its own id', async t => {
   const { autoIdOf, management } = await server.ssrLoadModule('/src/lib/management.ts');

@@ -9,7 +9,7 @@
 	import { ageLabel, autoRoute, formatCount, pools, providerName, type Account, type AutoModel, type Model, type ModelListing } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
 	type Group = { id: string; provider: string; mark: string; name: string; models: Model[] };
-	let { models, autos = [], listings = {}, accounts, busy, navigate, toggleModel, setModels, refreshModels, saveAuto, autoUpdated }: { models: Model[]; autos?: AutoModel[]; listings?: Record<string, ModelListing>; accounts: Account[]; busy: string; navigate: (screen: string) => void; toggleModel: (model: Model) => void; setModels: (ids: string[], enabled: boolean) => void; refreshModels: (pool?: string) => void; saveAuto: (auto: AutoModel) => void; autoUpdated: (message: string) => Promise<void> } = $props();
+	let { models, autos, listings = {}, accounts, busy, navigate, toggleModel, setModels, refreshModels, saveAuto, autoUpdated }: { models: Model[]; autos?: AutoModel[]; listings?: Record<string, ModelListing>; accounts: Account[]; busy: string; navigate: (screen: string) => void; toggleModel: (model: Model) => void; setModels: (ids: string[], enabled: boolean) => void; refreshModels: (pool?: string) => void; saveAuto: (auto: AutoModel) => void; autoUpdated: (message: string) => Promise<unknown> } = $props();
 	const storageKey = 'douane-models-open';
 	let search = $state('');
 	let open = $state<Record<string, boolean>>(stored());
@@ -30,7 +30,8 @@
 	let query = $derived(search.trim().toLowerCase());
 	// A provider name that matches keeps its whole list.
 	let shown = $derived(groups.map(group => ({ ...group, shown: !query || group.name.toLowerCase().includes(query) ? group.models : group.models.filter(m => `${m.id} ${m.name ?? ''}`.toLowerCase().includes(query)) })).filter(group => !query || group.shown.length));
-	let shownAutos = $derived(autos.filter(auto => !query || `${autoRoute}/${auto.id} ${auto.name ?? ''} ${auto.models.join(' ')}`.toLowerCase().includes(query)));
+	let autoNames = $derived(new Map(models.filter(model => model.route === autoRoute).map(model => [model.id, model.name])));
+	let shownAutos = $derived((autos ?? []).filter(auto => !query || `${autoRoute}/${auto.id} ${auto.name ?? autoNames.get(`${autoRoute}/${auto.id}`) ?? ''} ${auto.models.join(' ')}`.toLowerCase().includes(query)));
 	let foldable = $derived([...shownAutos.map(auto => `${autoRoute}/${auto.id}`), ...shown.map(group => group.id)]);
 	let allOpen = $derived(foldable.length > 0 && foldable.every(isOpen));
 	function stored(): Record<string, boolean> {
@@ -69,7 +70,7 @@
 {#if !groups.length}<section class="ledger"><EmptyState title={t('models.emptyTitle')} description={t('models.emptyDescription')} action={t('models.addAccount')} onclick={() => navigate('accounts')}/></section>
 {:else if !foldable.length}<section class="ledger"><EmptyState title={t('models.noMatchTitle')} description={t('models.noMatchDescription')}/></section>
 {:else}
-	{#if shownAutos.length || !query}<AutoModels autos={shownAutos} all={autos} {models} {marks} {busy} {isOpen} {toggle} {toggleModel} save={saveAuto} updated={autoUpdated}/>{/if}
+	{#if autos && (shownAutos.length || !query)}<AutoModels autos={shownAutos} all={autos} {models} {marks} {busy} {isOpen} {toggle} {toggleModel} save={saveAuto} updated={autoUpdated}/>{/if}
 	<div class="model-groups">
 		{#each shown as group (group.id)}
 			{@const enabled = group.models.filter(model => model.enabled !== false).length}

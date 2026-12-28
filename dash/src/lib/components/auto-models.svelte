@@ -10,10 +10,10 @@
 	import ModelPicker from './model-picker.svelte';
 	import OrderList from './order-list.svelte';
 	import ProviderMark from './provider-mark.svelte';
-	import { autoRoute, management, type AutoModel, type Model } from '$lib/management';
+	import { autoRoute, formatCount, management, type AutoModel, type Model } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
 	/** `autos` are the ones the search keeps, `all` every one. */
-	let { autos, all, models, marks, busy, isOpen, toggle, toggleModel, save, updated }: { autos: AutoModel[]; all: AutoModel[]; models: Model[]; marks: Record<string, string>; busy: string; isOpen: (id: string) => boolean; toggle: (id: string) => void; toggleModel: (model: Model) => void; save: (auto: AutoModel) => void; updated: (message: string) => Promise<void> } = $props();
+	let { autos, all, models, marks, busy, isOpen, toggle, toggleModel, save, updated }: { autos: AutoModel[]; all: AutoModel[]; models: Model[]; marks: Record<string, string>; busy: string; isOpen: (id: string) => boolean; toggle: (id: string) => void; toggleModel: (model: Model) => void; save: (auto: AutoModel) => void; updated: (message: string) => Promise<unknown> } = $props();
 	let editor = $state<{ auto: AutoModel | null } | null>(null);
 	let adding = $state<string | null>(null);
 	let deleting = $state<AutoModel | null>(null);
@@ -53,7 +53,7 @@
 				<button class="icon-button danger" disabled={!!busy} title={t('auto.delete', { name })} aria-label={t('auto.delete', { name })} onclick={() => { failure = ''; deleting = auto; }}><Trash2 size={18}/></button>
 				<button class="switch" class:on={model && model.enabled !== false} role="switch" aria-checked={!!model && model.enabled !== false} title={model ? undefined : t('auto.noSource')} aria-label={t('common.enable', { name })} disabled={!!busy || !model} onclick={() => model && toggleModel(model)}><span></span></button>
 			{/snippet}
-			<p class="auto-id"><ModelId id={fullId(auto)}/></p>
+			<p class="auto-id"><ModelId id={fullId(auto)}/>{#if model?.context_length}<span>{t('table.context')} {formatCount(model.context_length)}</span>{/if}</p>
 			<OrderList items={rows(auto)} {busy} move={(index, by) => move(auto, index, by)}>
 				{#snippet label(row)}
 					{@const source = listed.get(row.source)}
@@ -86,7 +86,7 @@
 	.autos-head { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
 	.autos-head p { max-width: 720px; margin: 6px 0 0; color: var(--muted); font-size: 15px; line-height: 1.5; }
 	.icon-button.danger:hover { color: var(--red); }
-	.auto-id { margin: 0; padding: 10px 16px 12px; border-bottom: 1px solid var(--border); }
+	.auto-id { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; margin: 0; padding: 10px 16px 12px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 14px; }
 	.source { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 6px 0; }
 	.source-text { min-width: 0; line-height: 1.4; overflow-wrap: anywhere; }
 	.source-text small { display: block; color: var(--muted); font-size: 14px; }
