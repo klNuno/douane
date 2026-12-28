@@ -1033,14 +1033,14 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
         response::IntoResponse,
         routing::get,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
     let vibe_forbidden = Arc::new(AtomicBool::new(false));
     let forbid_vibe = vibe_forbidden.clone();
     let nexus_ended = Arc::new(AtomicBool::new(false));
     let end_nexus = nexus_ended.clone();
-    let nexus_moved = Arc::new(AtomicBool::new(false));
-    let move_nexus = nexus_moved.clone();
+    let nexus_key = Arc::new(AtomicU16::new(200));
+    let answer_nexus_key = nexus_key.clone();
     let app = Router::new()
         .route(
             "/api/v1/key",
@@ -1093,11 +1093,11 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
         .route(
             "/verifyApiKey",
             get(move |headers: HeaderMap| {
-                let moved = move_nexus.load(Ordering::Relaxed);
+                let status = answer_nexus_key.load(Ordering::Relaxed);
                 async move {
                     assert_eq!(headers["authorization"], "Bearer fixture-nexus");
-                    if moved {
-                        return StatusCode::NOT_FOUND.into_response();
+                    if status != 200 {
+                        return StatusCode::from_u16(status).unwrap().into_response();
                     }
                     [
                         ("x-fireworks-account-id", "house"),
@@ -1280,12 +1280,20 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                 );
 
                 // Only the plan's own 404 means that there is none.
-                nexus_moved.store(true, Ordering::Relaxed);
+                nexus_key.store(404, Ordering::Relaxed);
                 let _ = service.refresh(&account.id).await;
                 let failed = service.get(&account.id).await.unwrap();
                 assert!(failed.error.is_some());
                 assert_eq!(failed.windows.len(), 2);
-                nexus_moved.store(false, Ordering::Relaxed);
+
+                // A plan that ended: Fireworks answers 402 from the first request.
+                nexus_key.store(402, Ordering::Relaxed);
+                let ended = service.refresh(&account.id).await.unwrap();
+                assert!(ended.error.is_none());
+                assert!(ended.windows.is_empty());
+                nexus_key.store(200, Ordering::Relaxed);
+                let back = service.refresh(&account.id).await.unwrap();
+                assert_eq!(back.windows.len(), 2);
 
                 nexus_ended.store(true, Ordering::Relaxed);
                 let ended = service.refresh(&account.id).await.unwrap();
