@@ -16,6 +16,7 @@ pub mod quota_view;
 mod refusal;
 pub mod relay;
 pub mod scheduler;
+mod session_log;
 pub mod settings;
 pub mod socket;
 mod socket_compat;

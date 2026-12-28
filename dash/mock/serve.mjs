@@ -284,7 +284,7 @@ const resets = (id) => {
 		{ scope: 'account', count: 1, next_expires_at: at(24 * 30), label: 'One full limit reset' },
 		{ scope: 'model', count: 1, next_expires_at: at(24 * 120), label: 'New model launch: one Fable reset' }
 	].filter(kind => !used(kind.scope)) : [];
-	return { account_id: id, provider: owner?.provider ?? '', status: ready ? 'ready' : 'unsupported', available_count: ready ? kinds.length : null, next_expires_at: kinds[0]?.next_expires_at ?? null, kinds, error: null };
+	return { account_id: id, provider: owner?.provider ?? '', status: ready ? 'ready' : 'unsupported', available_count: ready ? kinds.length : null, next_expires_at: kinds[0]?.next_expires_at ?? null, kinds, held: id === 'acc-claude-studio' ? [{ scope: 'model', count: 2, expires_at: at(24 * 70), label: 'New model launch: Fable resets', reason: 'seven_day' }] : [], error: null };
 };
 
 function api(method, path, body, query = new URLSearchParams()) {

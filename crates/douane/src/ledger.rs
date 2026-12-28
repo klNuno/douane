@@ -84,8 +84,23 @@ pub struct QuotaSample {
     pub reset_at: Option<i64>,
 }
 
+/// A provider's refusal to renew an account's session. Never holds a token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRefusal {
+    pub at: String,
+    pub account_id: String,
+    pub provider: String,
+    pub status: u16,
+    pub code: String,
+    pub detail: String,
+    /// Expiry of the access token the session still held, empty when unknown.
+    pub token_expires_at: String,
+}
+
 enum Command {
     Record(Call),
+    Refusal(SessionRefusal, oneshot::Sender<bool>),
+    Alerted(SessionRefusal),
     Samples(Vec<QuotaSample>),
     History(i64, i64, oneshot::Sender<Vec<QuotaSample>>),
     Prune(i64),
@@ -121,7 +136,7 @@ impl Ledger {
             !db.is_readonly("main")?,
             "request database must be writable by the service user"
         );
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS subscription_calls(id TEXT PRIMARY KEY,started_at TEXT NOT NULL,provider TEXT NOT NULL,account_id TEXT NOT NULL,model TEXT NOT NULL,status INTEGER NOT NULL,latency_ms INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,error TEXT,cache_read_tokens INTEGER NOT NULL DEFAULT 0,cache_write_tokens INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS subscription_calls_time ON subscription_calls(started_at DESC); CREATE TABLE IF NOT EXISTS quota_samples(at INTEGER NOT NULL,account_id TEXT NOT NULL,window_id TEXT NOT NULL,remaining REAL NOT NULL,reset_at INTEGER); CREATE INDEX IF NOT EXISTS quota_samples_series ON quota_samples(account_id,window_id,at); CREATE INDEX IF NOT EXISTS quota_samples_time ON quota_samples(at);")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS subscription_calls(id TEXT PRIMARY KEY,started_at TEXT NOT NULL,provider TEXT NOT NULL,account_id TEXT NOT NULL,model TEXT NOT NULL,status INTEGER NOT NULL,latency_ms INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,error TEXT,cache_read_tokens INTEGER NOT NULL DEFAULT 0,cache_write_tokens INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS subscription_calls_time ON subscription_calls(started_at DESC); CREATE TABLE IF NOT EXISTS quota_samples(at INTEGER NOT NULL,account_id TEXT NOT NULL,window_id TEXT NOT NULL,remaining REAL NOT NULL,reset_at INTEGER); CREATE INDEX IF NOT EXISTS quota_samples_series ON quota_samples(account_id,window_id,at); CREATE INDEX IF NOT EXISTS quota_samples_time ON quota_samples(at); CREATE TABLE IF NOT EXISTS session_refusals(at TEXT NOT NULL,account_id TEXT NOT NULL,provider TEXT NOT NULL,status INTEGER NOT NULL,code TEXT NOT NULL,detail TEXT NOT NULL,token_expires_at TEXT NOT NULL,alerted INTEGER NOT NULL DEFAULT 0,UNIQUE(account_id,token_expires_at,status,code));")?;
         for (name, definition) in [
             ("client_id", "TEXT"),
             ("request_id", "TEXT"),
@@ -157,13 +172,21 @@ impl Ledger {
                 ))
             },
         )?;
-        let (tx, mut rx) = mpsc::channel(1024);
         let mut db = db;
+        create_client_hours(&mut db)?;
+        let (tx, mut rx) = mpsc::channel(1024);
         std::thread::Builder::new().name("douane-ledger".into()).spawn(move || {
             while let Some(command)=rx.blocking_recv() {
                 match command {
                     Command::Record(c) => {
                         if let Err(e)=db.execute("INSERT INTO subscription_calls(id,started_at,provider,account_id,model,status,latency_ms,input_tokens,output_tokens,error,cache_read_tokens,cache_write_tokens,client_id,request_id,is_retry) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![c.id,c.started_at,c.provider,c.account_id,c.model,c.status,c.latency_ms,c.input_tokens,c.output_tokens,c.error,c.cache_read_tokens,c.cache_write_tokens,c.client_id,c.request_id,c.is_retry]) { tracing::warn!(error=%e,"could not persist request metadata"); }
+                    },
+                    Command::Refusal(refusal,reply) => {
+                        let alerted=insert_refusal(&db,&refusal).unwrap_or_else(|e| { tracing::warn!(error=%e,"could not persist a session refusal"); false });
+                        let _=reply.send(alerted);
+                    },
+                    Command::Alerted(r) => {
+                        if let Err(e)=db.execute("UPDATE session_refusals SET alerted=1 WHERE account_id=?1 AND token_expires_at=?2",[&r.account_id,&r.token_expires_at]) { tracing::warn!(error=%e,"could not persist a session alert"); }
                     },
                     Command::Samples(samples) => {
                         if let Err(e)=insert_samples(&mut db,&samples) { tracing::warn!(error=%e,"could not persist quota samples"); }
@@ -239,8 +262,22 @@ impl Ledger {
         }
         rx.await.unwrap_or_default()
     }
+    /// Keeps a refused session renewal, once per session and answer. True when
+    /// an alert about this session already went out: a restarted douane asks
+    /// the provider once more.
+    pub async fn record_refusal(&self, refusal: SessionRefusal) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Command::Refusal(refusal, tx)).await.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+    /// Remembers that the alert about this session arrived.
+    pub fn refusal_alerted(&self, refusal: SessionRefusal) {
+        let _ = self.tx.try_send(Command::Alerted(refusal));
+    }
     /// Totals by client, provider and model, and by client and hour, of the
-    /// calls recorded since `since` (RFC 3339, UTC).
+    /// calls recorded since the start of the hour of `since` (RFC 3339, UTC).
     pub async fn client_stats(&self, since: String) -> ClientStats {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(Command::Stats(since, tx)).await.is_err() {
@@ -321,14 +358,75 @@ fn quota_history(db: &Connection, from: i64, to: i64) -> rusqlite::Result<Vec<Qu
         .collect()
 }
 
+fn insert_refusal(db: &Connection, r: &SessionRefusal) -> rusqlite::Result<bool> {
+    db.execute(
+        "INSERT OR IGNORE INTO session_refusals(at,account_id,provider,status,code,detail,token_expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![r.at, r.account_id, r.provider, r.status, r.code, r.detail, r.token_expires_at],
+    )?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_refusals WHERE account_id=?1 AND token_expires_at=?2 AND token_expires_at<>'' AND alerted)",
+        [&r.account_id, &r.token_expires_at],
+        |row| row.get(0),
+    )
+}
+
+/// The calls summed by hour, client, provider and model, which a trigger keeps
+/// up to date: the client statistics read a month in milliseconds, where the
+/// calls themselves take seconds of the only ledger thread. Filled once from
+/// the calls already recorded. Rows of `subscription_calls` edited by hand are
+/// not followed: stop douane, `DROP TRIGGER client_hours_add; DROP TABLE
+/// client_hours;`, and the next start fills it again.
+fn create_client_hours(db: &mut Connection) -> rusqlite::Result<()> {
+    if db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_hours'")?
+        .exists([])?
+    {
+        return Ok(());
+    }
+    let transaction = db.transaction()?;
+    transaction.execute_batch(
+        "CREATE TABLE client_hours(
+            hour TEXT NOT NULL,client_id TEXT NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,
+            calls INTEGER NOT NULL,errors INTEGER NOT NULL,
+            input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,
+            cache_read_tokens INTEGER NOT NULL,cache_write_tokens INTEGER NOT NULL,
+            latency_ms INTEGER NOT NULL,last_at TEXT NOT NULL,
+            PRIMARY KEY(hour,client_id,provider,model)) WITHOUT ROWID;
+         INSERT INTO client_hours
+            SELECT substr(started_at,1,13),coalesce(client_id,''),provider,model,
+                   count(*) FILTER (WHERE NOT is_retry),
+                   count(*) FILTER (WHERE NOT is_retry AND (status>=400 OR error IS NOT NULL)),
+                   sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),
+                   sum(cache_write_tokens),sum(latency_ms),max(started_at)
+              FROM subscription_calls GROUP BY 1,2,3,4;
+         DROP TRIGGER IF EXISTS client_hours_add;
+         CREATE TRIGGER client_hours_add AFTER INSERT ON subscription_calls BEGIN
+            INSERT INTO client_hours VALUES(
+                substr(new.started_at,1,13),coalesce(new.client_id,''),new.provider,new.model,
+                NOT new.is_retry,
+                NOT new.is_retry AND (new.status>=400 OR new.error IS NOT NULL),
+                new.input_tokens,new.output_tokens,new.cache_read_tokens,
+                new.cache_write_tokens,new.latency_ms,new.started_at)
+            ON CONFLICT(hour,client_id,provider,model) DO UPDATE SET
+                calls=calls+excluded.calls,errors=errors+excluded.errors,
+                input_tokens=input_tokens+excluded.input_tokens,
+                output_tokens=output_tokens+excluded.output_tokens,
+                cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,
+                cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,
+                latency_ms=latency_ms+excluded.latency_ms,
+                last_at=max(last_at,excluded.last_at);
+         END;",
+    )?;
+    transaction.commit()
+}
+
 fn client_stats(db: &Connection, since: &str) -> rusqlite::Result<ClientStats> {
+    let since = since.get(..13).unwrap_or(since);
     let mut totals = db.prepare(
-        "SELECT coalesce(client_id,''),provider,model,
-                count(*) FILTER (WHERE NOT is_retry),
-                count(*) FILTER (WHERE NOT is_retry AND (status>=400 OR error IS NOT NULL)),
+        "SELECT client_id,provider,model,sum(calls),sum(errors),
                 sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),
-                sum(cache_write_tokens),sum(latency_ms),max(started_at)
-         FROM subscription_calls WHERE started_at>=?1 GROUP BY 1,2,3 ORDER BY 1,2,3",
+                sum(cache_write_tokens),sum(latency_ms),max(last_at)
+         FROM client_hours WHERE hour>=?1 GROUP BY 1,2,3 ORDER BY 1,2,3",
     )?;
     let totals = totals
         .query_map([since], |r| {
@@ -348,9 +446,8 @@ fn client_stats(db: &Connection, since: &str) -> rusqlite::Result<ClientStats> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut hours = db.prepare(
-        "SELECT coalesce(client_id,''),substr(started_at,1,13),
-                count(*) FILTER (WHERE NOT is_retry),sum(input_tokens+output_tokens)
-         FROM subscription_calls WHERE started_at>=?1 GROUP BY 1,2 ORDER BY 2,1",
+        "SELECT client_id,hour,sum(calls),sum(input_tokens+output_tokens)
+         FROM client_hours WHERE hour>=?1 GROUP BY 1,2 ORDER BY 2,1",
     )?;
     let hours = hours
         .query_map([since], |r| {
@@ -490,6 +587,70 @@ mod tests {
             nuno,
             [("2026-10-21T08", 2, 2100), ("2026-10-21T09", 1, 1050)]
         );
+    }
+
+    #[tokio::test]
+    async fn client_stats_count_the_calls_kept_before_the_hourly_sums_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.sqlite");
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.record(call("1", "2026-10-21T08:10:00Z", Some("nuno"), "opus", 200));
+        ledger.record(call("2", "2026-10-21T08:20:00Z", None, "opus", 503));
+        ledger.flush().await;
+        let before = ledger.client_stats(String::new()).await;
+        drop(ledger);
+        // A database from before the sums, then one that already has them.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER client_hours_add; DROP TABLE client_hours;")
+            .unwrap();
+        for _ in 0..2 {
+            let ledger = Ledger::open(&path).unwrap();
+            assert_eq!(ledger.client_stats(String::new()).await, before);
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.record(call("3", "2026-10-21T08:30:00Z", Some("nuno"), "opus", 200));
+        // The same id again is refused, so it counts nowhere.
+        ledger.record(call("3", "2026-10-21T08:30:00Z", Some("nuno"), "opus", 200));
+        let stats = ledger.client_stats("2026-10-21T08:59:00Z".into()).await;
+        let nuno = &stats.totals[1];
+        assert_eq!((nuno.calls, nuno.input_tokens), (2, 2000));
+        assert_eq!(nuno.last_at, "2026-10-21T08:30:00Z");
+        assert_eq!((stats.hours[1].calls, stats.hours[1].tokens), (2, 2100));
+    }
+
+    #[tokio::test]
+    async fn a_session_is_known_as_alerted_only_once_its_alert_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.sqlite");
+        let refusal = SessionRefusal {
+            at: "2026-10-21T08:10:00Z".into(),
+            account_id: "a".into(),
+            provider: "claude".into(),
+            status: 400,
+            code: "invalid_grant".into(),
+            detail: "Refresh token not found".into(),
+            token_expires_at: "2026-10-21T08:15:00Z".into(),
+        };
+        let ledger = Ledger::open(&path).unwrap();
+        assert!(!ledger.record_refusal(refusal.clone()).await);
+        drop(ledger);
+        let ledger = Ledger::open(&path).unwrap();
+        assert!(!ledger.record_refusal(refusal.clone()).await);
+        ledger.refusal_alerted(refusal.clone());
+        ledger.flush().await;
+        drop(ledger);
+        let ledger = Ledger::open(&path).unwrap();
+        let reworded = SessionRefusal {
+            code: "refresh_token_reused".into(),
+            ..refusal.clone()
+        };
+        assert!(ledger.record_refusal(reworded).await);
+        let next = SessionRefusal {
+            token_expires_at: "2026-10-22T08:15:00Z".into(),
+            ..refusal
+        };
+        assert!(!ledger.record_refusal(next).await);
     }
 
     fn sample(account: &str, window: &str, at: i64, remaining: f64) -> QuotaSample {

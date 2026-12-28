@@ -36,6 +36,10 @@ pub struct ResetStatus {
     pub next_expires_at: Option<String>,
     /// The available resets by what they clear, the widest first.
     pub kinds: Vec<ResetKind>,
+    /// Resets the account still holds but the provider refuses to run now.
+    pub held: Vec<HeldReset>,
+    /// Why the provider gives this account no resets, in its own word.
+    pub ineligible_reason: Option<String>,
     pub pending_request_id: Option<String>,
     pub error: Option<String>,
 }
@@ -58,6 +62,18 @@ pub struct ResetKind {
     pub next_expires_at: Option<String>,
     /// The provider's own name for the one used first.
     pub label: Option<String>,
+}
+
+/// A banked reset that cannot be used at the moment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeldReset {
+    pub scope: ResetScope,
+    pub count: u64,
+    pub expires_at: Option<String>,
+    pub label: Option<String>,
+    /// `paused`, `limit_not_reached`, the provider's own word, or the
+    /// exhausted windows that block it, such as `seven_day`.
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +119,8 @@ struct Reading {
     eligible: bool,
     count: u64,
     credits: Vec<Credit>,
+    held: Vec<HeldReset>,
+    ineligible_reason: Option<String>,
 }
 
 /// The user confirms in the dashboard; the broker owns credit selection and retries.
@@ -153,6 +171,8 @@ impl ResetManager {
             available_count: None,
             next_expires_at: None,
             kinds: Vec::new(),
+            held: Vec::new(),
+            ineligible_reason: None,
             pending_request_id: None,
             error: None,
         };
@@ -179,6 +199,8 @@ impl ResetManager {
         match result {
             Ok(reading) => {
                 status.available_count = Some(reading.count);
+                status.held = reading.held.clone();
+                status.ineligible_reason = reading.ineligible_reason.clone();
                 if account.provider == SubscriptionProvider::Codex
                     && reading
                         .credits
@@ -587,21 +609,22 @@ fn parse_claude(value: &Value) -> Result<Reading, ResetError> {
             eligible,
             count: 0,
             credits: Vec::new(),
+            held: Vec::new(),
+            ineligible_reason: word(ember.get("ineligible_reason")),
         });
     }
     let rows = ember
         .get("grants")
         .and_then(Value::as_array)
         .ok_or(SubscriptionError::InvalidResponse)?;
+    let at_limit = ember.get("at_limit").and_then(Value::as_bool);
     let mut credits = Vec::new();
+    let mut held = Vec::new();
     for row in rows {
-        if row.get("usable_now").and_then(Value::as_bool) != Some(true)
-            || row
-                .get("paused")
-                .is_some_and(|value| value != &Value::Bool(false))
-        {
-            continue;
-        }
+        let paused = row
+            .get("paused")
+            .is_some_and(|value| value != &Value::Bool(false));
+        let usable = !paused && row.get("usable_now").and_then(Value::as_bool) == Some(true);
         let Some(count) = row
             .get("resets_left")
             .and_then(Value::as_u64)
@@ -647,6 +670,16 @@ fn parse_claude(value: &Value) -> Result<Reading, ResetError> {
                     .collect::<String>()
             })
             .filter(|label| !label.is_empty());
+        if !usable {
+            held.push(HeldReset {
+                scope,
+                count,
+                expires_at,
+                label,
+                reason: held_reason(row, paused, at_limit),
+            });
+            continue;
+        }
         credits.push(Credit {
             id: id.into(),
             expires_at,
@@ -663,6 +696,43 @@ fn parse_claude(value: &Value) -> Result<Reading, ResetError> {
         eligible,
         count,
         credits,
+        held,
+        ineligible_reason: None,
+    })
+}
+
+/// A provider's identifier, never free text.
+fn word(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|word| {
+            !word.is_empty()
+                && word.len() <= 60
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+        .map(str::to_owned)
+}
+
+fn held_reason(row: &Value, paused: bool, at_limit: Option<bool>) -> Option<String> {
+    if paused {
+        return Some("paused".into());
+    }
+    let blocking: Vec<String> = row
+        .get("blocking")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|window| word(Some(window)))
+        .collect();
+    if !blocking.is_empty() {
+        return Some(blocking.join(","));
+    }
+    word(row.get("unavailable_reason")).or_else(|| {
+        (row.get("use_requires_limit").and_then(Value::as_bool) == Some(true)
+            && at_limit == Some(false))
+        .then(|| "limit_not_reached".into())
     })
 }
 
@@ -714,6 +784,8 @@ fn parse_codex(value: &Value) -> Result<Reading, ResetError> {
         eligible: true,
         count,
         credits,
+        held: Vec::new(),
+        ineligible_reason: None,
     })
 }
 
@@ -1074,6 +1146,41 @@ mod tests {
     }
 
     #[test]
+    fn a_fable_reset_that_cannot_run_now_is_still_shown_with_its_reason() {
+        let read = |at_limit: bool, more: Value| {
+            let mut row = json!({"id":"fable","label":"One Fable reset","resets_left":1,"usable_now":false,"paused":false,
+                "ends_at":"2099-01-01T00:00:00Z","clears":["five_hour","seven_day_overage_included"]});
+            row.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let reading = parse_claude(
+                &json!({"cedar_ember":{"eligible":true,"at_limit":at_limit,"grants":[row]}}),
+            )
+            .unwrap();
+            assert_eq!((reading.count, reading.credits.len()), (0, 0));
+            let held = reading.held[0].clone();
+            assert_eq!((held.scope, held.count), (ResetScope::Model, 1));
+            held.reason
+        };
+        assert_eq!(
+            read(true, json!({"blocking":["seven_day"]})).as_deref(),
+            Some("seven_day")
+        );
+        assert_eq!(
+            read(false, json!({"use_requires_limit":true,"blocking":[]})).as_deref(),
+            Some("limit_not_reached")
+        );
+        assert_eq!(
+            read(false, json!({"unavailable_reason":"nothing_used"})).as_deref(),
+            Some("nothing_used")
+        );
+        let out =
+            parse_claude(&json!({"cedar_ember":{"eligible":false,"ineligible_reason":"tier"}}))
+                .unwrap();
+        assert_eq!(out.ineligible_reason.as_deref(), Some("tier"));
+    }
+
+    #[test]
     fn unusable_and_expired_claude_grants_never_count() {
         let reading = parse_claude(&json!({"cedar_ember":{"eligible":true,"grants":[
             {"id":"expired", "resets_left":1, "usable_now":true,"ends_at":"2000-01-01T00:00:00Z"},
@@ -1085,6 +1192,14 @@ mod tests {
         ]}})).unwrap();
         assert_eq!(reading.count, 2);
         assert_eq!(next_credit(&reading, None).unwrap().id, "usable");
+        assert_eq!(
+            reading
+                .held
+                .iter()
+                .map(|held| (held.count, held.reason.as_deref()))
+                .collect::<Vec<_>>(),
+            [(3, Some("paused")), (2, None)]
+        );
         assert!(
             parse_outcome(
                 SubscriptionProvider::Claude,

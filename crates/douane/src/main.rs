@@ -154,6 +154,7 @@ async fn run(
     catalog_task.abort();
     state.quotas.save().await;
     state.ledger.flush().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), state.oauth.settled()).await;
     Ok(())
 }
 async fn shutdown() {

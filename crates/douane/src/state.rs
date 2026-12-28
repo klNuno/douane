@@ -111,6 +111,8 @@ impl AppState {
         if let Some(url) = &config.server.codex_token_url {
             oauth.codex_token_url = url.clone();
         }
+        let ledger = Ledger::open(&config.server.database)?;
+        oauth.session_log = Some(crate::session_log::SessionLog::from_env(ledger.clone()));
         let oauth = Arc::new(oauth);
         let quotas = Arc::new(QuotaService::with_oauth(
             client.clone(),
@@ -118,7 +120,6 @@ impl AppState {
             oauth.clone(),
         ));
         let resets = Arc::new(ResetManager::new(accounts.clone(), oauth.clone())?);
-        let ledger = Ledger::open(&config.server.database)?;
         let model_catalog = crate::models_dev::ModelCatalog::open(
             config
                 .server

@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 	import X from '@lucide/svelte/icons/x';
-	import { management, privateLabel, formatDate, newResetRequestId, type Account, type ResetAvailability, type ResetKind, type ResetScope } from '$lib/management';
+	import { management, privateLabel, formatDate, newResetRequestId, type Account, type HeldReset, type ResetAvailability, type ResetKind, type ResetScope } from '$lib/management';
 	import { t, type StringKey } from '$lib/i18n.svelte';
 	let { account, busy, updated }: { account: Account; busy: string; updated: () => Promise<void> } = $props();
 	let availability = $state.raw<ResetAvailability | null>(null);
@@ -14,14 +14,21 @@
 	let confirmation = $state('');
 	let requestId = '';
 	let kinds = $derived(availability?.kinds ?? []);
+	let held = $derived(availability?.status === 'ready' ? availability.held ?? [] : []);
 	// Resets that clear different things are never picked for the user.
 	let scope = $state<ResetScope | null>(null);
 	let chosen = $derived(kinds.find(kind => kind.scope === scope) ?? null);
 	let ready = $derived(confirmation === 'reset' && (pending || !kinds.length || !!chosen));
 	/** A button's name: the week, or the model family the provider's label names. */
-	function kindName(kind: ResetKind) {
+	function kindName(kind: { scope: ResetScope; label: string | null }) {
 		if (kind.scope === 'account') return account.provider === 'claude' ? t('resets.weekly') : t('resets.all');
 		return ['Fable', 'Opus', 'Sonnet', 'Haiku'].find(family => kind.label?.includes(family)) ?? t('resets.model');
+	}
+	function heldReason({ reason }: HeldReset) {
+		if (reason === 'paused') return t('resets.held.paused');
+		if (reason === 'limit_not_reached') return t('resets.held.limit');
+		if (reason?.split(',').includes('seven_day')) return t('resets.held.week');
+		return t('resets.held.now');
 	}
 	let dialog = $state<HTMLDialogElement>();
 	let supported = $derived(account.enabled && ['claude', 'codex'].includes(account.provider));
@@ -64,8 +71,9 @@
 		{:else if canReset && kinds.length}{#each kinds as kind (kind.scope)}<button class="button reset-button" disabled={!!busy || checking} title={kind.label ?? t(`resets.scope.${kind.scope}Info`)} aria-label={t('resets.useNamed', { count: kind.count, name: kindName(kind) })} onclick={() => open(kind.scope)}><RefreshCw size={17}/><strong class="tabular">{kind.count}</strong>{kindName(kind)}</button>{/each}
 		{:else if canReset}<button class="button reset-button" disabled={!!busy || checking} onclick={() => open()}><RefreshCw size={17}/>{t('resets.button', { count: availability?.available_count ?? 0 })}</button>
 		{:else if checking}<span class="reset-status">{t('resets.checking')}</span>
-		{:else if availability?.status === 'ready'}<span class="reset-status">{t('resets.none')}</span>
-		{:else if availability?.status !== 'unsupported'}<button class="reset-retry" disabled={!!busy} onclick={check}>{t('resets.check')}</button>{/if}
+		{:else if availability?.status === 'ready' && !held.length}<span class="reset-status">{t('resets.none')}</span>
+		{:else if availability?.status !== 'unsupported' && !held.length}<button class="reset-retry" disabled={!!busy} onclick={check}>{t('resets.check')}</button>{/if}
+		{#each held as reset}<span class="reset-status held" title={[reset.label, reset.expires_at && t('resets.held.until', { date: formatDate(reset.expires_at) })].filter(Boolean).join(' · ')}><strong class="tabular">{reset.count}</strong> {kindName(reset)} · {heldReason(reset)}</span>{/each}
 		{#if failure && !dialog?.open}<p class="reset-error" role="alert">{failure}</p>{/if}
 		{#if availability?.error && !failure && availability.status !== 'unsupported'}<p class="reset-error">{privateLabel(availability.error)}</p>{/if}
 	</div>
@@ -96,6 +104,7 @@
 	.reset-control { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 15px; }
 	.reset-button { font-size: 15px; padding: 8px 11px; min-height: 42px; }
 	.reset-status { font-size: 15px; color: var(--muted); }
+	.held { flex-basis: 100%; line-height: 1.5; }.held strong { color: var(--text); font-weight: 600; }
 	.reset-retry { padding: 4px 0; border: 0; background: transparent; color: var(--blue); font-size: 15px; }
 	.reset-error { flex-basis: 100%; font-size: 15px; color: var(--red); line-height: 1.5; margin: 6px 0; overflow-wrap: anywhere; }
 	dialog { max-width: min(520px,calc(100vw - 32px)); width: 100%; padding: 0; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); color: var(--text); box-shadow: 0 24px 100px #0008; }
