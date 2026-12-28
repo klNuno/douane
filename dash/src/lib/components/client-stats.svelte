@@ -17,12 +17,16 @@
 	let hovered = $state<number | null>(null);
 	let names = $derived(new Map(clients.map(client => [client.id, client.name])));
 
+	let asked = 0;
+	let answered = 0;
 	$effect(() => {
 		const hours = period.hours;
 		void version;
 		// A dashboard refresh asks again without dropping the answer on its way:
-		// only another period makes it useless.
-		management.clientStats(hours).then(value => { if (hours === period.hours) { loaded = { hours, stats: value }; failure = ''; } }, error => { if (hours === period.hours) failure = (error as Error).message; });
+		// only another period or a newer answer makes it useless.
+		const turn = ++asked;
+		const current = () => hours === period.hours && turn > answered && !!(answered = turn);
+		management.clientStats(hours).then(value => { if (current()) { loaded = { hours, stats: value }; failure = ''; } }, error => { if (current()) failure = (error as Error).message; });
 	});
 
 	/** Calls without a key predate the keys; ids no client holds belong to deleted clients. */

@@ -73,6 +73,8 @@ pub struct OAuthManager {
     revoked: std::sync::Mutex<BTreeMap<String, String>>,
     /// Where refused renewals are written down.
     pub(crate) session_log: Option<SessionLog>,
+    /// Read by each renewal while it runs, so `settled` can wait for them all.
+    renewing: Arc<tokio::sync::RwLock<()>>,
     /// GitHub's device flow and identity endpoints; tests use a loopback.
     pub(crate) copilot_device_url: String,
     pub(crate) copilot_token_url: String,
@@ -100,6 +102,7 @@ impl OAuthManager {
             google,
             revoked: std::sync::Mutex::new(BTreeMap::new()),
             session_log: None,
+            renewing: Default::default(),
             copilot_device_url: "https://github.com/login/device/code".into(),
             copilot_token_url: "https://github.com/login/oauth/access_token".into(),
             github_user_url: "https://api.github.com/user".into(),
@@ -472,13 +475,7 @@ impl OAuthManager {
     /// Resolves once no renewal is under way: a process that stops during one
     /// loses the session, like a caller that leaves.
     pub async fn settled(&self) {
-        let locks: Vec<_> = {
-            let locks = self.store.refresh_locks.lock().await;
-            locks.values().cloned().collect()
-        };
-        for lock in locks {
-            drop(lock.lock().await);
-        }
+        drop(self.renewing.write().await);
     }
 
     async fn refresh(
@@ -501,9 +498,13 @@ impl OAuthManager {
         // the old token, whose next use ends the session.
         let refused = refused.unwrap_or(&initial.access_token).to_owned();
         let (manager, id) = (self.clone(), id.to_owned());
-        tokio::spawn(async move { manager.renew(&id, force, &refused).await })
-            .await
-            .map_err(|_| SubscriptionError::Transport)?
+        let renewing = self.renewing.clone().read_owned().await;
+        tokio::spawn(async move {
+            let _renewing = renewing;
+            manager.renew(&id, force, &refused).await
+        })
+        .await
+        .map_err(|_| SubscriptionError::Transport)?
     }
 
     async fn renew(
@@ -2055,6 +2056,10 @@ mod tests {
         }
         request.abort();
         let _ = request.await;
+        // A stop waits for that renewal, whose answer is still on its way.
+        manager.settled().await;
+        let stored = store.get(&id).await.unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("refresh-2"));
         let renewed = manager.credential(&id).await.unwrap();
         assert_eq!(renewed.access_token, "access-2");
         assert_eq!(renewed.refresh_token.as_deref(), Some("refresh-2"));

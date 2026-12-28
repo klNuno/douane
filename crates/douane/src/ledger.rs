@@ -364,7 +364,7 @@ fn insert_refusal(db: &Connection, r: &SessionRefusal) -> rusqlite::Result<bool>
         params![r.at, r.account_id, r.provider, r.status, r.code, r.detail, r.token_expires_at],
     )?;
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_refusals WHERE account_id=?1 AND token_expires_at=?2 AND alerted)",
+        "SELECT EXISTS(SELECT 1 FROM session_refusals WHERE account_id=?1 AND token_expires_at=?2 AND token_expires_at<>'' AND alerted)",
         [&r.account_id, &r.token_expires_at],
         |row| row.get(0),
     )
