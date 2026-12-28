@@ -135,9 +135,33 @@ const models = [
 	model('claude', 'claude-haiku-5-5', 'Claude Haiku 5.5', 200_000), model('codex', 'gpt-6.1-sol', 'GPT-6.1 Sol', 1_050_000),
 	model('codex', 'gpt-6-luna', 'GPT-6 Luna', 1_000_000), model('xai', 'grok-4.7', 'Grok 4.7', 2_000_000),
 	model('copilot', 'gpt-4.1', 'GPT-4.1', 128_000), model('opencode_go', 'glm-5.3-flash', 'GLM 5.3 Flash', 200_000),
-	{ ...model('openai_compatible', 'deepseek-v4-pro', 'deepseek-v4-pro', 128_000), id: 'deepseek/deepseek-v4-pro' },
-	{ ...model('openai_compatible', 'google/gemma-4-31b-it:free', 'google/gemma-4-31b-it:free', 262_000), id: 'openrouter/google/gemma-4-31b-it:free' }
+	{ ...model('openai_compatible', 'deepseek-v4-pro', 'deepseek-v4-pro', 128_000), id: 'deepseek/deepseek-v4-pro', route: 'deepseek' },
+	{ ...model('openai_compatible', 'google/gemma-4-31b-it:free', 'google/gemma-4-31b-it:free', 262_000), id: 'openrouter/google/gemma-4-31b-it:free', route: 'openrouter' }
 ];
+// Auto models, kept in memory like the clients; their catalog rows follow each edit.
+const autoModels = [
+	{ id: 'night-batch', name: 'Night batch', models: ['deepseek/deepseek-v4-pro'] },
+	{ id: 'quick-chat', name: 'Quick chat', models: ['opencode_go/glm-5.3-flash', 'deepseek/deepseek-v4-pro', 'openrouter/google/gemma-4-31b-it:free', 'sample-route/quick-model'] }
+];
+function catalog() {
+	return [...models, ...autoModels.flatMap(({ id, name, models: sources }) => {
+		const first = models.find(m => sources.includes(m.id));
+		return first ? [{ ...first, id: `auto/${id}`, route: 'auto', provider: 'openai_compatible', name: name ?? first.name, enabled: true }] : [];
+	})];
+}
+function changeAuto(method, id, body) {
+	const index = autoModels.findIndex(auto => auto.id === id);
+	if (method === 'DELETE') {
+		if (index < 0) return [404, { error: { message: 'auto model not found' } }];
+		autoModels.splice(index, 1);
+		return [204, null];
+	}
+	if (!body?.models?.length) return [400, { error: { message: `auto model ${id} takes 1 to 16 sources` } }];
+	const auto = { id, name: body.name ?? null, models: body.models };
+	if (index < 0) autoModels.push(auto); else autoModels[index] = auto;
+	autoModels.sort((a, b) => a.id < b.id ? -1 : 1);
+	return { auto_model: auto };
+}
 const traffic = [
 	['claude-opus-5-5', 'claude', 'acc-claude-home', 2896], ['gpt-6.1-sol', 'codex', 'acc-codex', 3888], ['claude-sonnet-5-5', 'claude', 'acc-claude-work', 1239],
 	['grok-4.7', 'xai', 'acc-grok', 1346], ['claude-opus-5-5', 'claude', 'acc-claude-home', 5530], ['glm-5.3-flash', 'opencode_go', 'acc-go', 2092],
@@ -290,6 +314,8 @@ function api(method, path, body, query = new URLSearchParams()) {
 	if (method === 'GET' && path === '/oauth/sample-meta-device') return { status: 'pending', interval: 5 };
 	const target = path.match(/^\/clients(?:\/([^/]+))?$/);
 	if (target && method !== 'GET') return changeClient(method, target[1] && decodeURIComponent(target[1]), body ?? {});
+	const auto = path.match(/^\/auto-models\/([^/]+)$/);
+	if (auto && ['PUT', 'DELETE'].includes(method)) return changeAuto(method, decodeURIComponent(auto[1]), body);
 	if (method === 'POST' && path === '/restore') return { restored: 2, accounts: [], errors: [], settings: false };
 	if (method !== 'GET') return { ok: true };
 	const reset = path.match(/^\/accounts\/([^/]+)\/resets$/);
@@ -302,7 +328,8 @@ function api(method, path, body, query = new URLSearchParams()) {
 		case '/providers': return { providers };
 		case '/accounts': return { accounts };
 		case '/quotas': return { quotas };
-		case '/models': return { models };
+		case '/models': return { models: catalog() };
+		case '/auto-models': return { auto_models: autoModels };
 		case '/requests': {
 			const filtered = calls.filter(c => (!query.get('client') || c.client_id === query.get('client'))
 				&& (!query.has('errors') || c.error || c.status >= 400)

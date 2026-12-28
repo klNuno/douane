@@ -40,6 +40,12 @@ export type Model = { id: string; provider: string; name?: string; context_lengt
 /** When a pool's catalog was last read; `stale` when its live listing failed and the previous catalog stays. */
 export type ModelListing = { refreshed_at: string; stale: boolean };
 export type ModelsReport = { models: Model[]; listings?: Record<string, ModelListing> };
+/** One id (`auto/<id>`) served by the first of its sources that has quota left; `models` are full model ids, first choice first. */
+export type AutoModel = { id: string; name: string | null; models: string[] };
+/** The route of auto models in the catalog. */
+export const autoRoute = 'auto';
+/** The id a displayed name suggests: `DeepSeek Flash` gives `deepseek-flash`. */
+export function autoIdOf(name: string) { return name.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, ''); }
 export type Call = { request_id?: string; is_retry?: boolean; id: string | number; started_at: string; model: string; provider: string; account_id?: string | null; status: number; latency_ms?: number; input_tokens?: number; output_tokens?: number; cache_read_tokens?: number; cache_write_tokens?: number; error?: string | null; client_id?: string | null };
 export type HistoryFilter = { client?: string; day?: string; errors?: boolean; before?: number };
 export type Status = { dropped_logs?: number; version: string; uptime_seconds: number; in_flight: number; requests: number; errors: number; accounts: number; enabled_accounts: number; providers: number; input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_write_tokens?: number; client_api_base_url?: string | null; clients?: number };
@@ -113,6 +119,9 @@ export const management = {
 	models: () => request<ModelsReport>('/models'),
 	refreshModels: (pool?: string) => request<ModelsReport>(`/models/refresh${pool ? `?pool=${encodeURIComponent(pool)}` : ''}`, { method: 'POST' }),
 	setModelsEnabled: (ids: string[], enabled: boolean) => request('/models', { method: 'PATCH', body: JSON.stringify({ ids, enabled }) }),
+	autoModels: () => request<{ auto_models: AutoModel[] }>('/auto-models'),
+	saveAutoModel: ({ id, name, models }: AutoModel) => request<{ auto_model: AutoModel }>(`/auto-models/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ name, models }) }),
+	deleteAutoModel: (id: string) => request<void>(`/auto-models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 	requests: (filter: HistoryFilter = {}) => {
 		const query = new URLSearchParams();
 		if (filter.client) query.set('client', filter.client);

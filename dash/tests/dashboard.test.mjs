@@ -95,3 +95,38 @@ test('a budget in any ISO currency reads as money', async () => {
   assert.match(creditValue(45, 'EUR'), /€/);
   assert.match(creditValue(3.5, 'USD'), /\$/);
 });
+
+const autoCatalog = [
+  { id: 'one/flash', provider: 'openai_compatible', route: 'one', name: 'Flash One', enabled: true },
+  { id: 'one/spare', provider: 'openai_compatible', route: 'one', name: 'Spare', enabled: false },
+  { id: 'auto/quick', provider: 'claude', route: 'auto', name: 'Quick', enabled: true }
+];
+async function modelsPage(autos) {
+  const { default: ModelsView } = await server.ssrLoadModule('/src/lib/components/models-view.svelte');
+  return render(ModelsView, { props: { models: autoCatalog, autos, accounts: [], busy: '', navigate() {}, toggleModel() {}, setModels() {}, refreshModels() {}, saveAuto() {}, async autoUpdated() {} } }).body;
+}
+test('an auto model shows its sources in order, once, on the Models page', async () => {
+  const html = await modelsPage([{ id: 'quick', name: null, models: ['lost/flash', 'one/spare', 'one/flash'] }]);
+  const rows = html.slice(html.indexOf('<ol'), html.indexOf('</ol>'));
+  const places = ['lost/flash', 'one/spare', 'one/flash'].map(id => rows.indexOf(id));
+  assert.ok(places.every((place, index) => place > (places[index - 1] ?? 0)), String(places));
+  assert.match(rows, /Not listed/);
+  assert.match(rows, /Disabled/);
+  assert.equal(html.match(/<h2[^>]*>Quick<\/h2>/g)?.length, 1);
+  assert.doesNotMatch(html, /aria-label="auto models"/);
+});
+test('the last source of an auto model cannot be removed, and a repeated one still shows', async () => {
+  const removable = html => (html.match(/<button[^>]*aria-label="Remove [^>]*>/g) ?? []).map(button => !/ disabled/.test(button));
+  assert.deepEqual(removable(await modelsPage([{ id: 'quick', name: null, models: ['one/flash'] }])), [false]);
+  assert.deepEqual(removable(await modelsPage([{ id: 'quick', name: null, models: ['one/flash', 'one/flash'] }])), [true, true]);
+});
+test('an auto model is saved whole under its own id', async t => {
+  const { autoIdOf, management } = await server.ssrLoadModule('/src/lib/management.ts');
+  const put = t.mock.method(globalThis, 'fetch', async () => Response.json({ auto_model: {} }));
+  await management.saveAutoModel({ id: 'a b', name: null, models: ['one/flash'] });
+  const [url, options] = put.mock.calls[0].arguments;
+  assert.equal(url, '/admin/api/auto-models/a%20b');
+  assert.equal(options.method, 'PUT');
+  assert.deepEqual(JSON.parse(options.body), { name: null, models: ['one/flash'] });
+  assert.equal(autoIdOf(' Été  Flash v4.1 '), 'ete-flash-v4.1');
+});

@@ -1,5 +1,5 @@
 use super::AppState;
-use crate::settings::{AUTO_ROUTE, AutoModel};
+use crate::settings::{AUTO_ROUTE, AutoModel, Config};
 use crate::subscriptions::{AccountCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -356,26 +356,20 @@ impl AppState {
         // live reads is reflected in the rows we publish.
         let mut published = self.models.write().await;
         let config = self.config.read().await.clone();
-        let disabled = &config.disabled_models;
-        let mut models = models;
-        models.retain(|_, model| model.route.as_deref() != Some(AUTO_ROUTE));
-        for (name, auto) in &config.auto_models {
-            if let Some(row) = auto_row(name, auto, &models) {
-                models.insert(row.id.clone(), row);
-            }
-        }
         self.listed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend(listings);
-        *published = models
-            .into_values()
-            .map(|mut model| {
-                model.enabled =
-                    !disabled.contains(&model.id) && !disabled.contains(&model.upstream_id);
-                model
-            })
-            .collect();
+        *published = published_rows(models, &config);
+    }
+
+    /// Rebuilds the rows of the auto models from the catalog already read,
+    /// after a change to their configuration.
+    pub(crate) async fn republish_auto_models(&self) {
+        let mut published = self.models.write().await;
+        let config = self.config.read().await.clone();
+        let models = published.drain(..).map(|m| (m.id.clone(), m)).collect();
+        *published = published_rows(models, &config);
     }
 
     fn record_refresh(&self, only: Option<&str>, stale: BTreeMap<String, bool>) {
@@ -402,6 +396,25 @@ impl AppState {
             )
         }));
     }
+}
+
+/// The rows to publish: the models read from the accounts, the auto models of
+/// the configuration, and which of them are switched off.
+fn published_rows(mut models: BTreeMap<String, Model>, config: &Config) -> Vec<Model> {
+    let disabled = &config.disabled_models;
+    models.retain(|_, model| model.route.as_deref() != Some(AUTO_ROUTE));
+    for (name, auto) in &config.auto_models {
+        if let Some(row) = auto_row(name, auto, &models) {
+            models.insert(row.id.clone(), row);
+        }
+    }
+    models
+        .into_values()
+        .map(|mut model| {
+            model.enabled = !disabled.contains(&model.id) && !disabled.contains(&model.upstream_id);
+            model
+        })
+        .collect()
 }
 
 /// The catalog row of an auto model, once one of its sources is listed. Its

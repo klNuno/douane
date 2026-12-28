@@ -268,7 +268,7 @@ On OpenRouter, `:batch` rows are left out and each base chat model offers OpenRo
 
 ## Auto models
 
-An auto model is one id served by several of your sources, for a model you have through more than one subscription. Add it to the configuration file and restart douane:
+An auto model is one id served by several of your sources, for a model you have through more than one subscription. The **Models** page creates, renames and deletes them, and adds, removes or reorders their sources; each change is saved to the configuration file and counts from the next request. Written in that file by hand, they need a restart:
 
 ```toml
 [auto_models.deepseek-flash]
@@ -278,7 +278,7 @@ models = ["deepseek/deepseek-flash", "opencode_go/deepseek-v4.1-flash"] # first 
 
 Clients then see `auto/deepseek-flash` beside the sources, which stay listed under their own ids. Each request goes to the first source with quota left, paid credits of a subscription after every quota; one that refuses for quota, is down or does not serve the model gives way to the next before anything reaches the client. A conversation stays on the source that last answered it, which holds its prompt cache. douane never uses a source you did not list.
 
-The answer names its source in the `x-douane-source` header, and the model's row in `/v1/models` lists the ones the calling client can reach in `sources`, with the smallest context and output limits of its sources. Chat requests lose DeepSeek's own `thinking` and `store` fields, which other hosts refuse: `thinking` switched off becomes `reasoning_effort: "none"`. When every source is out of quota, the refusal's `retry-after` is the first one back. The Models page switches an auto model off like any other. Auto models do not go through the Gemini API.
+The answer names its source in the `x-douane-source` header, and the model's row in `/v1/models` lists the ones the calling client can reach in `sources`, with the smallest context and output limits of its sources. Chat requests lose DeepSeek's own `thinking` and `store` fields, which other hosts refuse: `thinking` switched off becomes `reasoning_effort: "none"`. When every source is out of quota, the refusal's `retry-after` is the first one back. The Models page switches an auto model off like any other. From a script, `GET /admin/api/auto-models` lists them, `PUT /admin/api/auto-models/{id}` with `{"name":"DeepSeek Flash","models":[...]}` creates or replaces `auto/{id}`, and `DELETE` removes it; a refused list changes nothing. Auto models do not go through the Gemini API.
 
 ## Routing and quotas
 
