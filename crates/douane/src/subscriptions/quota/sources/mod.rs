@@ -83,8 +83,11 @@ impl QuotaService {
             .send()
             .await
             .map_err(|_| SubscriptionError::Transport)?;
-        if !owner.status().is_success() {
-            return Err(SubscriptionError::Upstream(owner.status().as_u16()));
+        match owner.status().as_u16() {
+            200..=299 => {}
+            // The plan has ended: Fireworks asks for payment on every request.
+            402 => return Ok(json!({})),
+            status => return Err(SubscriptionError::Upstream(status)),
         }
         let (house, email) = nexus_owner(owner.headers()).ok_or(SubscriptionError::Unsupported)?;
         let read = |url| {
