@@ -22,7 +22,7 @@
 	import RiskNotice from '$lib/components/risk-notice.svelte';
 	import { acceptRisk, riskAccepted } from '$lib/risk';
 	import DouaneMark from '$lib/components/douane-mark.svelte';
-	import { management, formatDate, importErrors, type Account, type Quota, type Provider, type Model, type ModelListing, type Call, type HistoryFilter, type Status, type Settings, type QuotaDisplay, type QuotaWindowChoice, type ReserveWindow, type EndpointPatch, type ClientsReport } from '$lib/management';
+	import { management, formatDate, importErrors, type Account, type Quota, type Provider, type AutoModel, type Model, type ModelListing, type Call, type HistoryFilter, type Status, type Settings, type QuotaDisplay, type QuotaWindowChoice, type ReserveWindow, type EndpointPatch, type ClientsReport } from '$lib/management';
 	import LanguageSetting from '$lib/components/language-setting.svelte';
 	import { t, type StringKey } from '$lib/i18n.svelte';
 	const groups: { label: StringKey; items: { id: string; label: StringKey; icon: typeof Gauge }[] }[] = [
@@ -48,6 +48,7 @@
 	let quotas = $state.raw<Quota[]>([]);
 	let providers = $state.raw<Provider[]>([]);
 	let models = $state.raw<Model[]>([]);
+	let autos = $state.raw<AutoModel[]>();
 	let modelListings = $state.raw<Record<string, ModelListing>>({});
 	let calls = $state.raw<Call[]>([]);
 	let summary = $state.raw<Status | null>(null);
@@ -76,7 +77,7 @@
 		accounts: ['accounts', 'quotas', 'providers', 'settings'],
 		clients: ['accounts', 'clients'],
 		settings: ['accounts', 'settings', 'quotas', 'providers', 'clients'],
-		models: ['accounts', 'models'],
+		models: ['accounts', 'models', 'autos'],
 		overview: ['summary', 'calls'],
 		activity: ['accounts', 'clients', 'calls', 'summary'],
 		quickstart: ['accounts', 'summary', 'providers', 'calls']
@@ -109,6 +110,7 @@
 			read('quotas', management.quotas, data => { quotas = data.quotas; lastQuotas = new Date().toISOString(); }),
 			read('providers', management.providers, data => providers = data.providers),
 			read('models', management.models, data => { models = data.models; modelListings = data.listings ?? {}; }),
+			read('autos', management.autoModels, data => autos = data.auto_models),
 			read('calls', () => management.requests(screen === 'activity' ? filter : { client: setupClient }), data => {
 				calls = data.calls;
 				nextPage = data.next;
@@ -237,7 +239,7 @@
 			{:else if screen === 'accounts'}<AccountsView {accounts} {hiddenAccountIds} {quotas} {settings} {providers} {refresh} {setQuotaDisplay} {setQuotaWindows} {busy} {rename} {setReserve} {updateEndpoint} connect={() => connectOpen = true} {importFiles} toggle={(account) => mutate('account',() => management.setAccountEnabled(account.id,!account.enabled),t(account.enabled ? 'notice.accountDisabled' : 'notice.accountEnabled'))} {toggleAccountVisibility} remove={(account) => mutate('account',() => management.deleteAccount(account.id),t('notice.accountDeleted'))}/>
 			{:else if screen === 'clients'}<ClientsView activity={id => navigate('activity', id)} report={clients} {accounts} {busy} updated={async (message) => { await load(true); notice = message; }}/>
 			{:else if screen === 'settings'}{#if settings}<SettingsView clients={clients?.clients.map(c => c.id) ?? []} {settings} {providers} {accounts} {quotas} {busy} restore={restoreBackup} save={(next) => mutate('settings',() => management.settingsSave(next),t('notice.settingsSaved'))}/>{:else}<div class="page-heading"><div><h1>{t('nav.settings')}</h1><p class="page-description">{t('page.settingsUnavailable')}</p></div></div><LanguageSetting/>{/if}
-			{:else if screen === 'models'}<ModelsView {models} listings={modelListings} {accounts} {busy} {navigate} toggleModel={(model) => mutate('model',() => management.setModelEnabled(model.id,model.enabled === false),t('notice.modelUpdated'))} setModels={(ids, enabled) => mutate('models',() => management.setModelsEnabled(ids,enabled),t('notice.modelsUpdated', { count: ids.length }))} refreshModels={(pool) => mutate(`models:${pool ?? '*'}`,() => management.refreshModels(pool))}/>
+			{:else if screen === 'models'}<ModelsView {models} {autos} listings={modelListings} {accounts} {busy} {navigate} toggleModel={(model) => mutate('model',() => management.setModelEnabled(model.id,model.enabled === false),t('notice.modelUpdated'))} setModels={(ids, enabled) => mutate('models',() => management.setModelsEnabled(ids,enabled),t('notice.modelsUpdated', { count: ids.length }))} refreshModels={(pool) => mutate(`models:${pool ?? '*'}`,() => management.refreshModels(pool))} saveAuto={(auto) => mutate('auto',() => management.saveAutoModel(auto))} autoUpdated={(message) => mutate('auto',async () => {},message)}/>
 			{:else if screen === 'quickstart'}<SetupTool {accounts} {calls} {summary} {navigate} connect={select => { selectConnected = select; connectOpen = true; }} updated={watchClient}/>
 			{:else}{#key screen}<DataViews {filter} {changeFilter} {nextPage} {screen} {summary} {calls} {accounts} clients={clients?.clients ?? []} {navigate}/>{/key}{/if}
 		</main>

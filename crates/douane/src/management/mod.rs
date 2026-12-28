@@ -14,12 +14,14 @@ use std::{
 };
 
 mod accounts;
+mod auto_models;
 mod backup;
 mod clients;
 mod models;
 mod quotas;
 
 pub use accounts::*;
+pub use auto_models::*;
 pub use backup::*;
 pub use clients::*;
 pub use models::*;

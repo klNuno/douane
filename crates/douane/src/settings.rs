@@ -365,7 +365,7 @@ impl Config {
             .map(|auto| auto.models.as_slice())
     }
 
-    fn validate_auto_models(&self) -> Result<()> {
+    pub(crate) fn validate_auto_models(&self) -> Result<()> {
         for (name, auto) in &self.auto_models {
             if !window_id(name) || name.contains('/') {
                 bail!("an auto model name takes 1 to {MAX_WINDOW_ID} characters without a slash");

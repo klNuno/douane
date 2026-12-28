@@ -26,7 +26,7 @@ pub mod wire;
 
 use axum::{
     Router, middleware,
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use state::AppState;
 use std::sync::Arc;
@@ -133,6 +133,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/models/refresh", post(management::refresh_models))
         .route("/models/{*id}", patch(management::set_model))
+        .route("/auto-models", get(management::auto_models))
+        .route(
+            "/auto-models/{id}",
+            put(management::set_auto_model).delete(management::delete_auto_model),
+        )
         .route("/calls", get(management::calls))
         .route("/requests", get(management::requests))
         .route(

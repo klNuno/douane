@@ -2,6 +2,7 @@
 //! upstreams.
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,6 +19,7 @@ use douane::{
     settings::{AutoModel, Config},
     state::AppState,
 };
+use reqwest::Method;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -161,7 +163,7 @@ impl Gateway {
                 ],
             },
         );
-        let state = AppState::new(config, None).unwrap();
+        let state = AppState::new(config, Some(directory.path().join("douane.toml"))).unwrap();
         let (_, key) = state
             .clients
             .create(douane::clients::ClientPatch {
@@ -268,6 +270,43 @@ impl Gateway {
             .await
             .unwrap();
         assert_eq!(saved.status(), 200);
+    }
+
+    fn file(&self) -> PathBuf {
+        self.state.config_path.clone().unwrap()
+    }
+
+    fn admin(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("{}/admin/api{path}", self.server.url))
+    }
+
+    /// Creates or replaces an auto model as the Models page does.
+    async fn put(&self, name: &str, body: Value) -> (u16, Value) {
+        let saved = self
+            .admin(Method::PUT, &format!("/auto-models/{name}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (
+            saved.status().as_u16(),
+            saved.json().await.unwrap_or_default(),
+        )
+    }
+
+    async fn delete(&self, name: &str) -> u16 {
+        self.admin(Method::DELETE, &format!("/auto-models/{name}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    async fn autos(&self) -> Value {
+        let listed = self.admin(Method::GET, "/auto-models").send().await;
+        listed.unwrap().json().await.unwrap()
     }
 
     async fn rows(&self) -> Vec<Value> {
@@ -554,6 +593,157 @@ async fn the_catalog_lists_the_auto_model_with_the_sources_a_client_reaches() {
     gateway.state.refresh_models().await;
     assert!(auto().await.is_none());
     assert_eq!(gateway.ask("a").await, (503, None, vec![]));
+}
+
+#[tokio::test]
+async fn a_source_removed_from_the_dashboard_is_left_at_the_next_request() {
+    let gateway = Gateway::new().await;
+    assert_eq!(gateway.ask("a").await, from("one/flash", &["one"]));
+    let (status, saved) = gateway
+        .put(
+            "deepseek-flash",
+            json!({"name":" Flash ","models":["two/flash-old"]}),
+        )
+        .await;
+    let row = json!({"id":"deepseek-flash","name":"Flash","models":["two/flash-old"]});
+    assert_eq!((status, &saved["auto_model"]), (200, &row));
+    assert_eq!(gateway.autos().await, json!({"auto_models":[row]}));
+    // Even the conversation that `one` was answering.
+    assert_eq!(gateway.ask("a").await, from("two/flash-old", &["two"]));
+    gateway.refuse("two", 429, Some(60));
+    assert_eq!(gateway.ask("new").await, (429, None, vec!["two".into()]));
+    // Clients see the change without a catalog refresh.
+    let rows = gateway.rows().await;
+    let listed = rows.iter().find(|row| row["id"] == AUTO).unwrap();
+    assert_eq!(listed["name"], "Flash");
+    assert_eq!(listed["sources"], json!(["two/flash-old"]));
+    // The removed source still answers under its own id.
+    let direct = gateway.send("a", json!({"model":"one/flash"})).await;
+    assert_eq!(direct.status(), 200);
+    let direct: Value = direct.json().await.unwrap();
+    assert_eq!(direct["choices"][0]["message"]["content"], "one");
+}
+
+#[tokio::test]
+async fn sources_are_tried_in_the_order_the_dashboard_saved() {
+    let gateway = Gateway::new().await;
+    let models = json!(["two/flash-old", "paid/flash", "one/flash"]);
+    let (status, _) = gateway
+        .put("deepseek-flash", json!({"models":models}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(gateway.ask("a").await, from("two/flash-old", &["two"]));
+    gateway.refuse("two", 429, Some(3600));
+    gateway.refuse("paid", 429, Some(3600));
+    assert_eq!(
+        gateway.ask("a").await,
+        from("one/flash", &["two", "paid", "one"])
+    );
+}
+
+#[tokio::test]
+async fn auto_models_are_created_and_deleted_and_the_file_keeps_it() {
+    let gateway = Gateway::new().await;
+    let spare = json!({"model":"auto/spare"});
+    assert_eq!(gateway.send("a", spare.clone()).await.status(), 503);
+    let (status, _) = gateway
+        .put("spare", json!({"name":"","models":["paid/flash"]}))
+        .await;
+    assert_eq!(status, 200);
+    let answer = gateway.send("a", spare.clone()).await;
+    assert_eq!(answer.headers()["x-douane-source"], "paid/flash");
+    let saved = Config::load(&gateway.file()).unwrap().auto_models;
+    assert_eq!(saved, gateway.state.config.read().await.auto_models);
+    assert_eq!(
+        saved["spare"],
+        AutoModel {
+            name: None,
+            models: vec!["paid/flash".into()]
+        }
+    );
+    // One created again under the same name does not start switched off.
+    gateway.switch("auto/spare", false).await;
+    assert_eq!(gateway.delete("spare").await, 204);
+    assert_eq!(gateway.delete("spare").await, 404);
+    assert_eq!(gateway.send("a", spare.clone()).await.status(), 503);
+    assert!(
+        !gateway
+            .rows()
+            .await
+            .iter()
+            .any(|row| row["id"] == "auto/spare")
+    );
+    let saved = Config::load(&gateway.file()).unwrap();
+    assert_eq!(
+        saved.auto_models.keys().collect::<Vec<_>>(),
+        ["deepseek-flash"]
+    );
+    gateway.put("spare", json!({"models":["paid/flash"]})).await;
+    assert_eq!(gateway.send("a", spare).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_refused_edit_changes_neither_memory_nor_the_file() {
+    let gateway = Gateway::new().await;
+    let good = json!({"models":["two/flash-old","one/flash"]});
+    assert_eq!(gateway.put("deepseek-flash", good).await.0, 200);
+    let (before, file) = (
+        gateway.autos().await,
+        std::fs::read(gateway.file()).unwrap(),
+    );
+    for (name, body, reason) in [
+        ("deepseek-flash", json!({"models":[]}), "1 to 16 sources"),
+        (
+            "deepseek-flash",
+            json!({"name":"No sources"}),
+            "1 to 16 sources",
+        ),
+        ("deepseek-flash", json!({"models":["flash"]}), "\"flash\""),
+        (
+            "deepseek-flash",
+            json!({"models":["auto/deepseek-flash"]}),
+            "auto/deepseek-flash",
+        ),
+        (
+            "deepseek-flash",
+            json!({"models":["antigravity/gemini-3.8-flash"]}),
+            "Gemini API",
+        ),
+        (
+            "deepseek-flash",
+            json!({"models":["one/flash","one/flash"]}),
+            "twice",
+        ),
+        ("deepseek-flash", json!({"models":"one/flash"}), "models"),
+        (
+            "deepseek-flash",
+            json!({"models":["one/flash"],"weight":2}),
+            "weight",
+        ),
+        (
+            "deepseek-flash",
+            json!({"name":"x".repeat(81),"models":["one/flash"]}),
+            "80 characters",
+        ),
+        ("a%2Fb", json!({"models":["one/flash"]}), "without a slash"),
+        ("%20", json!({"models":["one/flash"]}), "1 to 80 characters"),
+    ] {
+        let (status, refused) = gateway.put(name, body.clone()).await;
+        assert_eq!(status, 400, "{name} {body}: {refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{body}: {message}");
+    }
+    // The guard of the other management writes covers this one.
+    let foreign = gateway
+        .admin(Method::DELETE, "/auto-models/deepseek-flash")
+        .header("origin", "https://elsewhere.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), 403);
+    assert_eq!(gateway.autos().await, before);
+    assert_eq!(std::fs::read(gateway.file()).unwrap(), file);
+    assert_eq!(gateway.ask("a").await, from("two/flash-old", &["two"]));
 }
 
 #[test]
