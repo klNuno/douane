@@ -4,6 +4,7 @@ use super::{
     AccountCredential, AccountStore, AccountSummary, SubscriptionError, SubscriptionProvider,
     parse_timestamp, random_id, timestamp,
 };
+use crate::session_log::{Refusal, SessionLog};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -70,6 +71,8 @@ pub struct OAuthManager {
     /// same answer and only looks like abuse on the account; a reconnect
     /// stores a new token, which is asked normally.
     revoked: std::sync::Mutex<BTreeMap<String, String>>,
+    /// Where refused renewals are written down.
+    pub(crate) session_log: Option<SessionLog>,
     /// GitHub's device flow and identity endpoints; tests use a loopback.
     pub(crate) copilot_device_url: String,
     pub(crate) copilot_token_url: String,
@@ -96,6 +99,7 @@ impl OAuthManager {
             claude_token_url: "https://platform.claude.com/v1/oauth/token".into(),
             google,
             revoked: std::sync::Mutex::new(BTreeMap::new()),
+            session_log: None,
             copilot_device_url: "https://github.com/login/device/code".into(),
             copilot_token_url: "https://github.com/login/oauth/access_token".into(),
             github_user_url: "https://api.github.com/user".into(),
@@ -433,18 +437,24 @@ impl OAuthManager {
         }
     }
 
-    pub async fn credential(&self, id: &str) -> Result<AccountCredential, SubscriptionError> {
+    pub async fn credential(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<AccountCredential, SubscriptionError> {
         self.refresh(id, false, None).await
     }
 
-    pub async fn force_refresh(&self, id: &str) -> Result<AccountCredential, SubscriptionError> {
+    pub async fn force_refresh(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<AccountCredential, SubscriptionError> {
         self.refresh(id, true, None).await
     }
 
     /// Renews the access token a provider refused, unless another caller
     /// already replaced it: renewing again could revoke that newer token.
     pub async fn renew_refused(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         refused: &str,
     ) -> Result<AccountCredential, SubscriptionError> {
@@ -459,8 +469,20 @@ impl OAuthManager {
             .is_some_and(|revoked| revoked == refresh_token)
     }
 
+    /// Resolves once no renewal is under way: a process that stops during one
+    /// loses the session, like a caller that leaves.
+    pub async fn settled(&self) {
+        let locks: Vec<_> = {
+            let locks = self.store.refresh_locks.lock().await;
+            locks.values().cloned().collect()
+        };
+        for lock in locks {
+            drop(lock.lock().await);
+        }
+    }
+
     async fn refresh(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         force: bool,
         refused: Option<&str>,
@@ -473,7 +495,23 @@ impl OAuthManager {
         if !force && !initial.needs_refresh() {
             return Ok(initial);
         }
-        let refused = refused.unwrap_or(&initial.access_token);
+        // A client that hangs up drops the request it was waiting for. The
+        // provider has replaced the refresh token by the time it answers, so a
+        // renewal goes on without its caller: an answer nobody stores leaves
+        // the old token, whose next use ends the session.
+        let refused = refused.unwrap_or(&initial.access_token).to_owned();
+        let (manager, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move { manager.renew(&id, force, &refused).await })
+            .await
+            .map_err(|_| SubscriptionError::Transport)?
+    }
+
+    async fn renew(
+        &self,
+        id: &str,
+        force: bool,
+        refused: &str,
+    ) -> Result<AccountCredential, SubscriptionError> {
         let lock = self
             .store
             .refresh_locks
@@ -528,10 +566,10 @@ impl OAuthManager {
                 .form(&[("grant_type", "refresh_token"), ("client_id", "17e5f671-d194-4dfb-9706-5516cb48c098"), ("refresh_token", refresh_token)]),
             _ => return Err(SubscriptionError::Unsupported),
         };
-        let result = send_refresh(request).await;
+        let result = send_refresh(request, refresh_token).await;
         let response = match result {
             Ok(response) => response,
-            Err(error) => {
+            Err((error, refusal)) => {
                 let reason = if matches!(error, SubscriptionError::SessionRevoked) {
                     self.revoked
                         .lock()
@@ -542,6 +580,9 @@ impl OAuthManager {
                     "provider request failed"
                 };
                 self.store.mark_error_for(&started, reason).await;
+                if let (Some(log), Some(refusal)) = (&self.session_log, refusal) {
+                    log.refused(&started, refusal).await;
+                }
                 return Err(error);
             }
         };
@@ -959,60 +1000,47 @@ pub(super) async fn send_json_received(
 const GOOGLE_ERROR_BODY_LIMIT: usize = 65_536;
 const REFRESH_ERROR_BODY_LIMIT: usize = 16_384;
 
-/// Token refresh with a bounded look at the OAuth error code. A revoked or
-/// reused refresh token cannot recover by retrying, so it surfaces as
-/// `SessionRevoked` instead of a bare HTTP status. The body is never logged
-/// or stored: only the standard `error` code is read.
-async fn send_refresh(request: reqwest::RequestBuilder) -> Result<Value, SubscriptionError> {
+/// Token refresh with a bounded look at the OAuth error. A revoked or reused
+/// refresh token cannot recover by retrying, so it surfaces as
+/// `SessionRevoked` instead of a bare HTTP status. Of the body, only the
+/// error code and its description are kept, see [`Refusal`].
+async fn send_refresh(
+    request: reqwest::RequestBuilder,
+    refresh_token: &str,
+) -> Result<Value, (SubscriptionError, Option<Refusal>)> {
     let mut response = request
         .timeout(Duration::from_secs(30))
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|_| SubscriptionError::Transport)?;
+        .map_err(|_| (SubscriptionError::Transport, None))?;
     let status = response.status();
     if status.is_success() {
         return response
             .json::<Value>()
             .await
-            .map_err(|_| SubscriptionError::InvalidResponse);
+            .map_err(|_| (SubscriptionError::InvalidResponse, None));
     }
-    if matches!(status.as_u16(), 400 | 401) {
-        let mut body = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if body.len() + chunk.len() <= REFRESH_ERROR_BODY_LIMIT => {
-                    body.extend_from_slice(&chunk)
-                }
-                Ok(None) => break,
-                _ => return Err(SubscriptionError::Upstream(status.as_u16())),
-            }
-        }
-        if refresh_error_is_revocation(&body) {
-            return Err(SubscriptionError::SessionRevoked);
+    let status = status.as_u16();
+    let error = SubscriptionError::Upstream(status);
+    if !matches!(status, 400 | 401 | 403) {
+        return Err((error, None));
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > REFRESH_ERROR_BODY_LIMIT {
+            body.clear();
+            break;
         }
     }
-    Err(SubscriptionError::Upstream(status.as_u16()))
-}
-
-pub(crate) fn refresh_error_is_revocation(body: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    let code = value.get("error").and_then(|error| {
+    let refusal = Refusal::read(status, &body, refresh_token);
+    let error = if refusal.revoked {
+        SubscriptionError::SessionRevoked
+    } else {
         error
-            .as_str()
-            .or_else(|| error.get("code").and_then(Value::as_str))
-    });
-    matches!(
-        code,
-        Some(
-            "invalid_grant"
-                | "refresh_token_reused"
-                | "refresh_token_expired"
-                | "refresh_token_invalidated"
-        )
-    )
+    };
+    Err((error, Some(refusal)))
 }
 
 pub(crate) fn validate_google_verification_url(value: &str) -> Option<String> {
@@ -1240,6 +1268,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut manager = OAuthManager::new(reqwest::Client::new(), store.clone());
         manager.codex_token_url = format!("{base}/token");
+        let manager = Arc::new(manager);
         let fresh = manager
             .renew_refused(&account.id, "first-fixture")
             .await
@@ -1368,6 +1397,7 @@ mod tests {
         manager.meta_device_url = format!("{base}/device");
         manager.meta_token_url = format!("{base}/token");
         manager.meta_mint_url = format!("{base}/mint");
+        let manager = Arc::new(manager);
         let attempt = manager
             .start(SubscriptionProvider::Meta, None)
             .await
@@ -1590,16 +1620,28 @@ mod tests {
 
     #[test]
     fn revoked_refresh_tokens_are_terminal() {
-        assert!(refresh_error_is_revocation(
-            br#"{"error":"invalid_grant","error_description":"Bad Request"}"#
-        ));
-        assert!(refresh_error_is_revocation(
-            br#"{"error":{"code":"refresh_token_reused","message":"x"}}"#
-        ));
-        assert!(!refresh_error_is_revocation(
-            br#"{"error":"invalid_request","error_description":"client_secret is missing."}"#
-        ));
-        assert!(!refresh_error_is_revocation(b"<html>bad gateway</html>"));
+        let read = |body: &str| Refusal::read(400, body.as_bytes(), "secret-token");
+        let google = read(r#"{"error":"invalid_grant","error_description":"Bad Request"}"#);
+        assert!(google.revoked);
+        assert_eq!(google.detail, "Bad Request");
+        let codex = read(
+            r#"{"error":{"code":"refresh_token_reused","message":"secret-token\nwas already used"}}"#,
+        );
+        assert!(codex.revoked);
+        assert_eq!(codex.detail, "[token] was already used");
+        assert!(
+            !read(r#"{"error":"invalid_request","error_description":"client_secret is missing."}"#)
+                .revoked
+        );
+        let page = read("<html>bad gateway</html>");
+        assert!(!page.revoked);
+        assert!(page.code.is_empty() && page.detail.is_empty());
+        assert!(!Refusal::read(403, br#"{"error":"invalid_grant"}"#, "").revoked);
+        let typed = read(r#"{"type":"error","error":{"type":"invalid_grant"}}"#);
+        assert_eq!(
+            (typed.code.as_str(), typed.revoked),
+            ("invalid_grant", false)
+        );
         assert!(
             SubscriptionError::SessionRevoked
                 .to_string()
@@ -1920,8 +1962,10 @@ mod tests {
         let summary = store.import(json!({"type":"codex","access_token":"old","refresh_token":"old-refresh","expired":"2020-01-01T00:00:00Z"}), None).await.unwrap();
         let mut first = OAuthManager::new(reqwest::Client::new(), store.clone());
         first.codex_token_url = endpoint.clone();
+        let first = Arc::new(first);
         let mut second = OAuthManager::new(reqwest::Client::new(), store.clone());
         second.codex_token_url = endpoint;
+        let second = Arc::new(second);
         let (one, two) = tokio::join!(
             first.credential(&summary.id),
             second.credential(&summary.id)
@@ -1966,6 +2010,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_caller_that_leaves_during_a_renewal_does_not_lose_the_rotated_token() {
+        let valid = Arc::new(std::sync::Mutex::new("refresh-1".to_owned()));
+        let server = valid.clone();
+        // Like the providers: the token is replaced before the answer is read.
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(
+                move |axum::Form(form): axum::Form<BTreeMap<String, String>>| async move {
+                    {
+                        let mut valid = server.lock().unwrap();
+                        if form["refresh_token"] != *valid {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(json!({"error":"invalid_grant"})),
+                            );
+                        }
+                        *valid = "refresh-2".into();
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600})),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+        let id = store.import(json!({"type":"codex","access_token":"access-1","refresh_token":"refresh-1","expired":"2020-01-01T00:00:00Z"}), None).await.unwrap().id;
+        let mut manager = OAuthManager::new(reqwest::Client::new(), store.clone());
+        manager.codex_token_url = endpoint;
+        let manager = Arc::new(manager);
+        // A client that hangs up drops its request, as here.
+        let (caller, account) = (manager.clone(), id.clone());
+        let request = tokio::spawn(async move { caller.credential(&account).await });
+        while *valid.lock().unwrap() == "refresh-1" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        request.abort();
+        let _ = request.await;
+        let renewed = manager.credential(&id).await.unwrap();
+        assert_eq!(renewed.access_token, "access-2");
+        assert_eq!(renewed.refresh_token.as_deref(), Some("refresh-2"));
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_is_written_down_and_alerted_once() {
+        type Alerts = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+        let alerts: Alerts = Default::default();
+        let received = alerts.clone();
+        let app =
+            axum::Router::new()
+                .route(
+                    "/token",
+                    axum::routing::post(|| async {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({"error":{"code":"refresh_token_invalidated",
+                            "message":"revoked-refresh was signed out"}})),
+                        )
+                    }),
+                )
+                .route(
+                    "/alert",
+                    axum::routing::post(
+                        move |headers: axum::http::HeaderMap,
+                              axum::Json(body): axum::Json<Value>| async move {
+                            let key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+                            received.lock().await.push((key.map(Into::into), body));
+                        },
+                    ),
+                );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("calls.sqlite");
+        let store = Arc::new(AccountStore::open(directory.path().join("auth")).unwrap());
+        let summary = store.import(json!({"type":"codex","access_token":"old-access","refresh_token":"revoked-refresh","expired":"2020-01-01T00:00:00Z"}), None).await.unwrap();
+        let ledger = crate::ledger::Ledger::open(&database).unwrap();
+        // The second manager is a restarted douane: it asks once more.
+        for _ in 0..2 {
+            let mut manager = OAuthManager::new(reqwest::Client::new(), store.clone());
+            manager.codex_token_url = format!("{base}/token");
+            let alert = crate::session_log::Alert {
+                url: format!("{base}/alert"),
+                key: Some("relay-key".into()),
+            };
+            manager.session_log = Some(SessionLog::new(ledger.clone(), Some(alert)));
+            let manager = Arc::new(manager);
+            assert!(matches!(
+                manager.credential(&summary.id).await,
+                Err(SubscriptionError::SessionRevoked)
+            ));
+            for _ in 0..200 {
+                if !alerts.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The answer to the alert is read and written down.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ledger.flush().await;
+        }
+        let alerts = alerts.lock().await.clone();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].0.as_deref(), Some("relay-key"));
+        let message = alerts[0].1["message"].as_str().unwrap();
+        assert!(message.contains("HTTP 401 refresh_token_invalidated"));
+        assert!(message.contains("[token] was signed out"));
+        let rows: Vec<(String, u16, String, String)> = rusqlite::Connection::open(&database)
+            .unwrap()
+            .prepare("SELECT account_id,status,code,detail||token_expires_at FROM session_refusals")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&rows[0].0, rows[0].1), (&summary.id, 401));
+        assert_eq!(rows[0].2, "refresh_token_invalidated");
+        assert!(
+            rows[0].3.ends_with("2020-01-01T00:00:00Z") && !rows[0].3.contains("revoked-refresh")
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
     async fn a_revoked_refresh_token_is_not_sent_again_until_the_account_reconnects() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1993,6 +2175,7 @@ mod tests {
         let summary = store.import(json!({"type":"codex","access_token":"old","refresh_token":"revoked-refresh","expired":"2020-01-01T00:00:00Z"}), None).await.unwrap();
         let mut manager = OAuthManager::new(reqwest::Client::new(), store.clone());
         manager.codex_token_url = endpoint;
+        let manager = Arc::new(manager);
         for _ in 0..3 {
             assert!(matches!(
                 manager.credential(&summary.id).await,

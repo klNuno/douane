@@ -8,7 +8,10 @@
 	const periods = [{ id: 'day', hours: 24 }, { id: 'week', hours: 24 * 7 }, { id: 'month', hours: 24 * 30 }] as const;
 	type Period = (typeof periods)[number];
 	let period = $state<Period>(periods[0]);
-	let stats = $state.raw<ClientStats | null>(null);
+	let loaded = $state.raw<{ hours: number; stats: ClientStats } | null>(null);
+	let stats = $derived(loaded?.stats ?? null);
+	/** Until the chosen period answers, the figures shown are those of the last one, dimmed. */
+	let pending = $derived(loaded?.hours !== period.hours);
 	let failure = $state('');
 	let open = $state<string | null>(null);
 	let hovered = $state<number | null>(null);
@@ -17,9 +20,9 @@
 	$effect(() => {
 		const hours = period.hours;
 		void version;
-		let current = true;
-		management.clientStats(hours).then(value => { if (current) { stats = value; failure = ''; } }, error => { if (current) failure = (error as Error).message; });
-		return () => { current = false; };
+		// A dashboard refresh asks again without dropping the answer on its way:
+		// only another period makes it useless.
+		management.clientStats(hours).then(value => { if (hours === period.hours) { loaded = { hours, stats: value }; failure = ''; } }, error => { if (hours === period.hours) failure = (error as Error).message; });
 	});
 
 	/** Calls without a key predate the keys; ids no client holds belong to deleted clients. */
@@ -57,9 +60,10 @@
 	// UTC hours for a day, local days beyond: a bucket per column, oldest first,
 	// from the one holding the period's start, which the totals count, to now.
 	let buckets = $derived.by(() => {
-		const hourly = period.hours <= 24;
+		const span = loaded?.hours ?? period.hours;
+		const hourly = span <= 24;
 		const now = new Date();
-		const since = stats ? new Date(stats.since) : new Date(now.getTime() - period.hours * 3_600_000);
+		const since = stats ? new Date(stats.since) : new Date(now.getTime() - span * 3_600_000);
 		const slots: { start: Date; label: string; values: Map<string, number>; total: number }[] = [];
 		const slot = (start: Date) => slots.push({ start, label: '', values: new Map(), total: 0 });
 		if (hourly) {
@@ -69,7 +73,7 @@
 			const last = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 			for (let day = new Date(since.getFullYear(), since.getMonth(), since.getDate()); day <= last; day = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1)) slot(day);
 		}
-		const time = new Intl.DateTimeFormat(locale(), hourly ? { hour: language() === 'en' ? 'numeric' : '2-digit', minute: '2-digit' } : { weekday: period.hours <= 168 ? 'short' : undefined, day: 'numeric', month: 'short' });
+		const time = new Intl.DateTimeFormat(locale(), hourly ? { hour: language() === 'en' ? 'numeric' : '2-digit', minute: '2-digit' } : { weekday: span <= 168 ? 'short' : undefined, day: 'numeric', month: 'short' });
 		for (const slot of slots) slot.label = time.format(slot.start);
 		for (const hour of stats?.hours ?? []) {
 			const start = new Date(`${hour.hour}:00:00Z`);
@@ -96,11 +100,12 @@
 <section class="stats">
 	<div class="section-toolbar"><h2 class="section-title">{t('stats.title')}<span class="info" title={t('stats.info')} aria-label={t('stats.info')}><Info size={16}/></span></h2>
 		<div class="periods" role="group" aria-label={t('stats.period')}>
-			{#each periods as item (item.id)}<button class:active={period.id === item.id} aria-pressed={period.id === item.id} onclick={() => { period = item; hovered = null; }}>{t(`stats.${item.id}`)}</button>{/each}
+			{#each periods as item (item.id)}<button class:active={period.id === item.id} aria-pressed={period.id === item.id} onclick={() => { if (period.id !== item.id) { period = item; hovered = null; failure = ''; } }}>{t(`stats.${item.id}`)}</button>{/each}
 		</div>
 	</div>
 	{#if failure}<p class="dialog-error" role="alert">{failure}</p>{/if}
-	<div class="ledger stats-card">
+	{#if !(failure && pending)}
+	<div class="ledger stats-card" class:pending aria-busy={pending}>
 		<div class="tiles">
 			<div><span>{t('stats.tokens')}</span><strong class="tabular">{formatCount(sum.tokens)}</strong></div>
 			<div><span>{t('stats.calls')}</span><strong class="tabular">{formatCount(sum.calls)}</strong></div>
@@ -119,7 +124,7 @@
 				{/each}
 			</div>
 			<div class="axis"><span>{buckets[0]?.label}</span><span>{buckets[Math.floor(buckets.length / 2)]?.label}</span><span>{buckets.at(-1)?.label}</span></div>
-			{#if hovered != null}
+			{#if hovered != null && buckets[hovered]}
 				{@const bucket = buckets[hovered]}
 				<div class="tip" style:left="{((hovered + 0.5) / buckets.length) * 100}%" class:right={hovered > buckets.length / 2}>
 					<p>{bucket.label}</p>
@@ -157,6 +162,7 @@
 			{:else}<p class="empty">{t('stats.empty')}</p>{/each}
 		</div>
 	</div>
+	{/if}
 </section>
 
 <style>
@@ -169,7 +175,8 @@
 	.periods { display: inline-flex; padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: var(--background); }
 	.periods button { min-height: 32px; padding: 4px 13px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font-size: 14px; font-weight: 550; cursor: pointer; }
 	.periods button.active { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
-	.stats-card { display: grid; gap: 20px; padding: 20px; }
+	.stats-card { display: grid; gap: 20px; padding: 20px; transition: opacity .15s; }
+	.stats-card.pending { opacity: .4; }
 	.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
 	.tiles div { display: grid; gap: 4px; }
 	.tiles span { color: var(--muted); font-size: 14px; }

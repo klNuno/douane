@@ -24,15 +24,17 @@ pub struct StatsPeriod {
 /// Longest period the client statistics cover: 90 days.
 const MAX_STATS_HOURS: u32 = 90 * 24;
 
-/// What each client spent over the last `hours` (24 by default): totals by
+/// What each client spent over the last `hours` (24 by default), from the
+/// start of the hour that opens them: totals by model and tokens by hour.
 pub async fn client_stats(
     State(state): State<Arc<AppState>>,
     Query(period): Query<StatsPeriod>,
 ) -> Json<Value> {
     let hours = period.hours.unwrap_or(24).clamp(1, MAX_STATS_HOURS);
-    let since = crate::subscriptions::timestamp(
-        time::OffsetDateTime::now_utc() - time::Duration::hours(hours.into()),
-    );
+    let since = time::OffsetDateTime::now_utc() - time::Duration::hours(hours.into());
+    let into_hour = time::Duration::seconds(since.unix_timestamp().rem_euclid(3600))
+        + time::Duration::nanoseconds(since.nanosecond().into());
+    let since = crate::subscriptions::timestamp(since - into_hour);
     let stats = state.ledger.client_stats(since.clone()).await;
     Json(json!({"since": since, "totals": stats.totals, "hours": stats.hours}))
 }
