@@ -30,8 +30,10 @@
 	let query = $derived(search.trim().toLowerCase());
 	// A provider name that matches keeps its whole list.
 	let shown = $derived(groups.map(group => ({ ...group, shown: !query || group.name.toLowerCase().includes(query) ? group.models : group.models.filter(m => `${m.id} ${m.name ?? ''}`.toLowerCase().includes(query)) })).filter(group => !query || group.shown.length));
-	let autoNames = $derived(new Map(models.filter(model => model.route === autoRoute).map(model => [model.id, model.name])));
-	let shownAutos = $derived((autos ?? []).filter(auto => !query || `${autoRoute}/${auto.id} ${auto.name ?? autoNames.get(`${autoRoute}/${auto.id}`) ?? ''} ${auto.models.join(' ')}`.toLowerCase().includes(query)));
+	let names = $derived(new Map(models.map(model => [model.id, model.name])));
+	// Every name and id its block shows, sources included.
+	const autoText = (auto: AutoModel) => [auto.name, ...[`${autoRoute}/${auto.id}`, ...auto.models].flatMap(id => [id, names.get(id)])].join(' ');
+	let shownAutos = $derived((autos ?? []).filter(auto => !query || autoText(auto).toLowerCase().includes(query)));
 	let foldable = $derived([...shownAutos.map(auto => `${autoRoute}/${auto.id}`), ...shown.map(group => group.id)]);
 	let allOpen = $derived(foldable.length > 0 && foldable.every(isOpen));
 	function stored(): Record<string, boolean> {
