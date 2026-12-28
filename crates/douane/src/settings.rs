@@ -75,7 +75,8 @@ pub struct Settings {
     pub keep_fable: bool,
     /// How `/v1/quotas` presents each provider's accounts. Absent means per account.
     pub quota_display: BTreeMap<String, QuotaDisplay>,
-    /// Which windows `/v1/quotas` shows for each provider, and the one shown first.
+    /// Which windows and credits `/v1/quotas` shows for each provider or
+    /// custom endpoint route, and the window shown first.
     pub quota_windows: BTreeMap<String, QuotaWindows>,
     /// Show the optional provider consumption pace on the dashboard.
     pub show_provider_pace: bool,
@@ -278,8 +279,9 @@ impl Settings {
         }
         if self.quota_windows.keys().any(|p| {
             crate::subscriptions::SubscriptionProvider::parse(p).map(|p| p.as_str()) != Some(p)
+                && !crate::subscriptions::valid_route(p)
         }) {
-            bail!("unknown quota windows provider");
+            bail!("unknown quota windows provider or route");
         }
         if self.plan_weights.keys().any(|p| {
             crate::subscriptions::SubscriptionProvider::parse(p).map(|p| p.as_str()) != Some(p)
@@ -320,11 +322,9 @@ impl Settings {
         }
     }
 
-    pub fn quota_windows(
-        &self,
-        provider: crate::subscriptions::SubscriptionProvider,
-    ) -> Option<&QuotaWindows> {
-        self.quota_windows.get(provider.as_str())
+    /// The choice for a provider's id or a custom endpoint's route.
+    pub fn quota_windows(&self, id: &str) -> Option<&QuotaWindows> {
+        self.quota_windows.get(id)
     }
 
     pub fn quota_display(

@@ -14,7 +14,7 @@
 	import EmptyState from './empty-state.svelte';
 	import AccountReserve from './account-reserve.svelte';
 	import EndpointEditor from './endpoint-editor.svelte';
-	import { providerName, formatDate, privateLabel, accountStatus, accountWarning, type Account, type EndpointPatch, type Quota, type ReserveWindow, type Settings, type Provider, type QuotaDisplay, type QuotaWindowChoice } from '$lib/management';
+	import { providerName, quotaPools, formatDate, privateLabel, accountStatus, accountWarning, type Account, type EndpointPatch, type Quota, type ReserveWindow, type Settings, type Provider, type QuotaDisplay, type QuotaWindowChoice } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
 	let { accounts, hiddenAccountIds, quotas, settings, providers, busy, connect, importFiles, toggle, toggleAccountVisibility, remove, rename, setReserve, updateEndpoint, refresh, setQuotaDisplay, setQuotaWindows }: { accounts: Account[]; hiddenAccountIds: ReadonlySet<string>; quotas: Quota[]; settings: Settings | null; providers: Provider[]; busy: string; connect: () => void; importFiles: (files: FileList) => void; toggle: (account: Account) => void; toggleAccountVisibility: (id: string) => void; remove: (account: Account) => void; rename: (account: Account, name: string) => Promise<void>; setReserve: (account: Account, reserve: number | null, windows: ReserveWindow[]) => Promise<boolean>; updateEndpoint: (account: Account, patch: EndpointPatch) => Promise<boolean>; refresh: (id?: string) => void; setQuotaDisplay: (provider: string, display: QuotaDisplay) => Promise<void>; setQuotaWindows: (provider: string, choice: QuotaWindowChoice) => Promise<void> } = $props();
 	let search = $state('');
@@ -45,8 +45,9 @@
 	{:else if !filtered.length}<section class="ledger"><EmptyState title={t('common.noMatchingAccount')} description={t('common.tryOtherName')}/></section>
 	{:else}
 		{#each groups as group (group.id)}
+			{@const reported = quotaPools(accounts.filter(a => a.provider === group.id), providers)}
 			<section class="account-group" aria-label={providerName(group.id)}>
-				<header class="group-heading"><div class="group-identity"><ProviderMark provider={group.id} size={25}/><h2>{providerName(group.id)}</h2><span class="count-badge">{group.accounts.length}</span></div>{#if !providers.some(p => p.id === group.id && !p.quota)}<ProviderQuotaSettings provider={group.id} {accounts} {quotas} {settings} {busy} {setQuotaDisplay} {setQuotaWindows}/>{/if}</header>
+				<header class="group-heading"><div class="group-identity"><ProviderMark provider={group.id} size={25}/><h2>{providerName(group.id)}</h2><span class="count-badge">{group.accounts.length}</span></div>{#if reported.length}<ProviderQuotaSettings provider={group.id} pools={reported} {quotas} {settings} {busy} {setQuotaDisplay} {setQuotaWindows}/>{/if}</header>
 				<div class="ledger"><table><thead><tr><th>{t('accounts.colAccount')}</th><th>{t('accounts.colStatus')}</th><th>{t('accounts.colReserve')}</th><th class="actions-heading">{t('accounts.colActions')}</th></tr></thead><tbody>
 					{#each group.accounts as account (account.id)}
 						{@const quota = quotas.find(q => q.account_id === account.id)}

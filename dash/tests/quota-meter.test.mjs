@@ -36,7 +36,7 @@ test('provider pace is hidden unless enabled in settings', () => {
 
 test('quotas only display data and resets; account management lives elsewhere', () => {
   const body = page();
-  assert.doesNotMatch(body, /Connect an account|In Boite \/ clients|Rename account|Windows<\/button>/);
+  assert.doesNotMatch(body, /Connect an account|In Boite \/ clients|Rename account|Quotas in Boite<\/button>/);
 });
 
 test('quotas can be refreshed from the quotas page, all at once or per account', () => {

@@ -252,28 +252,27 @@ async fn quota_windows_persist_and_reject_bad_ids() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("douane.toml");
     let app = douane::router(state(directory.path(), Some(path.clone())));
-    let choice = json!({"claude":{"hidden":["seven-day-opus"],"primary":"five-hour"}});
+    // A custom endpoint's route takes a choice like a subscription.
+    let choice = json!({
+        "claude":{"hidden":["seven-day-opus"],"primary":"five-hour"},
+        "openrouter":{"hidden":["openrouter-free-daily"],"primary":null}
+    });
 
     let (status, settings) = send(&app, patch_settings(json!({ "quota_windows": choice }))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(settings["quota_windows"], choice);
     let saved = Config::load(&path).unwrap();
-    let windows = saved
-        .settings
-        .quota_windows(SubscriptionProvider::Claude)
-        .unwrap();
+    let windows = saved.settings.quota_windows("claude").unwrap();
     assert_eq!(windows.primary.as_deref(), Some("five-hour"));
     assert!(windows.hidden.contains("seven-day-opus"));
-    assert!(
-        saved
-            .settings
-            .quota_windows(SubscriptionProvider::Codex)
-            .is_none()
-    );
+    let route = saved.settings.quota_windows("openrouter").unwrap();
+    assert!(route.hidden.contains("openrouter-free-daily"));
+    assert!(saved.settings.quota_windows("codex").is_none());
 
     let long = "x".repeat(81);
     for invalid in [
         json!({"quota_windows":{"anthropic":{}}}),
+        json!({"quota_windows":{"Open Router":{}}}),
         json!({"quota_windows":{"claude":{"hidden":[""]}}}),
         json!({"quota_windows":{"claude":{"hidden":[long]}}}),
         json!({"quota_windows":{"claude":{"primary":"a\nb"}}}),

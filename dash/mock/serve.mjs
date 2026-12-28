@@ -33,12 +33,13 @@ const accounts = [
 	account('acc-copilot', 'copilot', 'GitHub', { subscription: tier('pro', 'Copilot Pro') }),
 	account('acc-go', 'opencode_go', 'OpenCode Go', { subscription: tier('go', 'OpenCode Go') }),
 	account('acc-deepseek', 'openai_compatible', 'DeepSeek', { route: 'deepseek', base_url: 'https://api.deepseek.com/v1', dialect: 'chat', models: [] }),
-	account('acc-openrouter', 'openai_compatible', 'OpenRouter', { route: 'openrouter', base_url: 'https://openrouter.ai/api/v1', dialect: 'chat', models: [] }),
+	account('acc-openrouter', 'openai_compatible', 'OpenRouter', { route: 'openrouter', base_url: 'https://openrouter.ai/api/v1', dialect: 'chat', models: [], quota_supported: true }),
+	account('acc-nexus', 'openai_compatible', 'Nexus', { route: 'nexus', base_url: 'https://api.fireworks.ai/inference/v1', dialect: 'chat', models: [], quota_supported: true }),
 	// One Mistral route: an API key on the API budget, a Vibe key on the Vibe Code allowance.
 	account('acc-mistral-api', 'openai_compatible', 'Mistral API', { route: 'mistral', base_url: 'https://api.mistral.ai/v1', dialect: 'chat', models: [], quota_supported: true }),
 	account('acc-mistral-vibe', 'openai_compatible', 'Mistral Vibe', { route: 'mistral', base_url: 'https://api.mistral.ai/v1', dialect: 'chat', models: [], metadata: { call_type: 'main_call' }, quota_supported: true })
 ];
-const window = (id, label, remaining_percent, hours) => ({ id, label, remaining_percent, reset_at: at(hours) });
+const window = (id, label, remaining_percent, hours) => ({ id, label, remaining_percent, reset_at: hours == null ? null : at(hours) });
 const quota = (account_id, windows, extra = {}) => ({
 	account_id, windows, credits: [], subscription: accounts.find((a) => a.id === account_id)?.subscription ?? null,
 	updated_at: ago(3), error: null, verification_required: false, verification_available: false, ...extra
@@ -62,6 +63,14 @@ const quotas = [
 	quota('acc-mistral-api', [window('mistral-api-monthly', 'API monthly budget', 90, 24 * 16)], {
 		credits: [{ id: 'mistral-api-monthly', label: 'API monthly budget', used: 5, limit: 50, remaining: 45, unit: 'EUR', reset_at: at(24 * 16), unlimited: null, enabled: null }]
 	}),
+	quota('acc-openrouter', [window('openrouter-free-daily', 'Free models daily', 95, 7)], {
+		credits: [
+			{ id: 'openrouter-key', label: 'Key spending cap', used: 3.5, limit: null, remaining: null, unit: 'USD', reset_at: null, unlimited: true, enabled: null },
+			{ id: 'openrouter-free-daily', label: 'Free models daily', used: 50, limit: 1000, remaining: 950, unit: 'requests', reset_at: at(7), unlimited: null, enabled: null }
+		]
+	}),
+	// Fireworks sends the share used and no reset date.
+	quota('acc-nexus', [window('nexus-five-hour', '5 hours', 55, null), window('nexus-monthly', 'Monthly', 18, null)]),
 	quota('acc-mistral-vibe', [window('mistral-vibe-monthly', 'Vibe Code monthly quota', 62.5, 24 * 16)])
 ];
 // Recorded quota history over the last six days, consistent with the snapshot above:

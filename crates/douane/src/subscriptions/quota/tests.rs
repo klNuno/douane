@@ -1028,6 +1028,7 @@ async fn compatible_quota_drops_the_other_budget_when_call_type_changes() {
 async fn compatible_quota_reads_only_documented_billing_endpoints() {
     use axum::{
         Json, Router,
+        extract::Query,
         http::{HeaderMap, StatusCode},
         response::IntoResponse,
         routing::get,
@@ -1036,6 +1037,10 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
 
     let vibe_forbidden = Arc::new(AtomicBool::new(false));
     let forbid_vibe = vibe_forbidden.clone();
+    let nexus_ended = Arc::new(AtomicBool::new(false));
+    let end_nexus = nexus_ended.clone();
+    let nexus_moved = Arc::new(AtomicBool::new(false));
+    let move_nexus = nexus_moved.clone();
     let app = Router::new()
         .route(
             "/api/v1/key",
@@ -1084,6 +1089,50 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                     .into_response()
                 }
             }),
+        )
+        .route(
+            "/verifyApiKey",
+            get(move |headers: HeaderMap| {
+                let moved = move_nexus.load(Ordering::Relaxed);
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-nexus");
+                    if moved {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    [
+                        ("x-fireworks-account-id", "house"),
+                        ("x-fireworks-developer-email", "me+fixture@example.com"),
+                    ]
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/accounts/house/users",
+            get(
+                |headers: HeaderMap, Query(query): Query<BTreeMap<String, String>>| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-nexus");
+                    assert_eq!(query["filter"], "email=\"me+fixture@example.com\"");
+                    Json(json!({"users": [{"name": "accounts/house/users/me"}]}))
+                },
+            ),
+        )
+        .route(
+            "/v1/accounts/house/users/me/nexusPlanUsage",
+            get(move |headers: HeaderMap| {
+                let ended = end_nexus.load(Ordering::Relaxed);
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-nexus");
+                    if ended {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    Json(json!({
+                        "monthly": {"usedPercent": 100}, "rollingWindow": {"usedPercent": 45},
+                        "overageStatus": "OVERAGE_STATUS_ACTIVE"
+                    }))
+                    .into_response()
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1098,6 +1147,7 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
         ("refuseless", "https://api.refuseless.com/v1", true),
         ("mistral-vibe", "https://api.mistral.ai/v1", true),
         ("mistral-studio", "https://api.mistral.ai/v1", true),
+        ("nexus", "https://api.fireworks.ai/inference/v1", true),
         ("hinoki", "https://inference.hinoki.security/v1", false),
         ("private", "https://api.refuseless.com.example/v1", false),
     ] {
@@ -1213,6 +1263,34 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                 assert_eq!(first.credits[0].unit, "EUR");
                 assert_eq!(first.credits[0].remaining, Some(45.0));
                 assert_eq!(first.credits[0].limit, Some(50.0));
+            }
+            "nexus" => {
+                assert!(first.credits.is_empty());
+                let windows: Vec<_> = first
+                    .windows
+                    .iter()
+                    .map(|w| (w.id.as_str(), w.label.as_str(), w.remaining_percent))
+                    .collect();
+                assert_eq!(
+                    windows,
+                    [
+                        ("nexus-five-hour", "5 hours", Some(55.0)),
+                        ("nexus-monthly", "Monthly", Some(0.0)),
+                    ]
+                );
+
+                // Only the plan's own 404 means that there is none.
+                nexus_moved.store(true, Ordering::Relaxed);
+                let _ = service.refresh(&account.id).await;
+                let failed = service.get(&account.id).await.unwrap();
+                assert!(failed.error.is_some());
+                assert_eq!(failed.windows.len(), 2);
+                nexus_moved.store(false, Ordering::Relaxed);
+
+                nexus_ended.store(true, Ordering::Relaxed);
+                let ended = service.refresh(&account.id).await.unwrap();
+                assert!(ended.error.is_none());
+                assert!(ended.windows.is_empty());
             }
             _ => unreachable!(),
         }
