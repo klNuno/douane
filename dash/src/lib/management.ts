@@ -157,7 +157,7 @@ export const providerNames: Record<string, string> = {
 /** The pool an account serves: its route for a custom endpoint, else its provider. */
 export function accountPool(account: Account) { return account.route || account.provider; }
 /** API hosts whose custom endpoints show their brand's mark. */
-const brandHosts: Record<string, string> = { 'api.anthropic.com': 'claude', 'api.openai.com': 'openai', 'api.mistral.ai': 'mistral', 'openrouter.ai': 'openrouter' };
+const brandHosts: Record<string, string> = { 'api.anthropic.com': 'claude', 'api.openai.com': 'openai', 'api.mistral.ai': 'mistral', 'openrouter.ai': 'openrouter', 'api.fireworks.ai': 'fireworks' };
 /** The mark an account shows: its API host's brand for a custom endpoint, else its provider. */
 export function accountMark(account: Pick<Account, 'provider' | 'base_url'>) {
 	if (account.provider !== 'openai_compatible' || !account.base_url) return account.provider;
@@ -174,6 +174,21 @@ export function pools(accounts: Account[]): Pool[] {
 		byId.set(id, pool);
 	}
 	return [...byId.values()];
+}
+/** A quota `/v1/quotas` can leave out; only a window can be the main one. */
+export type QuotaLine = { id: string; label: string; window: boolean };
+/** What these accounts reported, in first-seen order. An allowance sent both as a window and as a credit is one line. */
+export function quotaLines(accounts: Account[], quotas: Quota[]): QuotaLine[] {
+	const ids = new Set(accounts.map(account => account.id));
+	const read = quotas.filter(quota => ids.has(quota.account_id));
+	const lines = new Map<string, QuotaLine>();
+	for (const { id, label } of read.flatMap(quota => quota.windows)) if (!lines.has(id)) lines.set(id, { id, label, window: true });
+	for (const { id, label } of read.flatMap(quota => quota.credits ?? [])) if (!lines.has(id)) lines.set(id, { id, label, window: false });
+	return [...lines.values()];
+}
+/** The pools of an account group whose quotas `/v1/quotas` sends: custom endpoints go out under their route, if Douane reads their billing. */
+export function quotaPools(accounts: Account[], providers: Provider[]): Pool[] {
+	return pools(accounts.filter(account => account.provider === 'openai_compatible' ? account.route && account.quota_supported : !providers.some(p => p.id === account.provider && !p.quota)));
 }
 export function privateLabel(value: string, showEmails = false) { return showEmails ? value : value.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, t('private.account')); }
 export function importErrors(errors: ImportError[]) { return errors.map(error => typeof error === 'string' ? error : error.name ? t('api.errorPrefix', { name: privateLabel(error.name), error: error.error }) : error.error).join(' '); }

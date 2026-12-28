@@ -39,7 +39,7 @@ douane connects your Claude, ChatGPT (Codex), Antigravity, Muse Code, Grok, GitH
 | Gemini CLI, Kimi | Credential import | Read from the provider |
 | GitHub Copilot | Device code in the dashboard, or OpenCode's `auth.json` | Monthly premium requests |
 | Qwen | Credential import | Not reported |
-| Custom endpoints (DeepSeek, OpenRouter, Groq, NVIDIA NIM...) | An API key in the dashboard or `douanectl endpoint add` | OpenRouter key limits and free-model requests, Refuseless credits, and Mistral Vibe monthly usage when the key has usage permission |
+| Custom endpoints (DeepSeek, OpenRouter, Groq, NVIDIA NIM...) | An API key in the dashboard or `douanectl endpoint add` | OpenRouter key limits and free-model requests, Refuseless credits, Mistral Vibe monthly usage when the key has usage permission, and the five-hour and monthly limits of a Fireworks Nexus plan |
 
 What a provider exposes depends on the account and plan. A quota douane cannot read stays unknown; it is never estimated.
 
@@ -137,7 +137,7 @@ On **Set up a tool**, choose Boite, Claude Code or an OpenAI-compatible client. 
 | OpenAI-compatible tools | Base URL `http://127.0.0.1:8787/v1`, API key: a client key `dk_...`, a model id from `/v1/models` |
 | Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` (no `/v1`), `ANTHROPIC_AUTH_TOKEN=dk_...` |
 | Grok CLI | `XAI_API_KEY=dk_...`, `GROK_MODELS_BASE_URL` and `GROK_XAI_API_BASE_URL` set to `http://127.0.0.1:8787/v1`, `GROK_MODELS_LIST_URL=http://127.0.0.1:8787/v1/models?provider=xai&ids=upstream` |
-| [Boite](https://github.com/mtsu-dev/boite) | Subscription proxy set to the dashboard URL, and its key field to a client key: Boite lists the models and draws each account's quota bars from `/v1/quotas` |
+| [Boite](https://github.com/mtsu-dev/boite) | Subscription proxy set to the dashboard URL, and its key field to a client key: Boite lists the models and draws each account's quota bars from `/v1/quotas`, without those switched off under **Accounts > Quotas in Boite** |
 
 For the Grok CLI, a session saved by `grok login` takes precedence over the key; set `GROK_AUTH_PATH` to a missing file to keep it out.
 

@@ -127,8 +127,8 @@ pub fn overview(
                 (label(&account.name).to_lowercase(), account.id.clone())
             });
             let name = group.name(&members);
-            // Display choices are kept per subscription; a route shows its
-            // accounts one by one.
+            // Averages are kept per subscription; a route shows its accounts
+            // one by one.
             let provider = match &group {
                 Group::Provider(provider) => Some(*provider),
                 Group::Route(_) => None,
@@ -145,11 +145,17 @@ pub fn overview(
                     .map(|(account, snapshot)| account_entry(account, *snapshot))
                     .collect(),
             };
-            if let Some(choice) = provider.and_then(|p| settings.quota_windows(p)) {
-                for entry in &mut entries {
-                    arrange(&mut entry["windows"], choice);
+            let choice = settings.quota_windows(group.id());
+            entries.retain_mut(|entry| {
+                let failed = !has_lines(entry) && !entry["error"].is_null();
+                if let Some(choice) = choice {
+                    arrange(entry, choice);
                 }
-            }
+                // An endpoint with every line hidden, or without a plan, says
+                // nothing. Its route stays, empty: without it Boite would
+                // judge the route's models by a subscription.
+                provider.is_some() || failed || has_lines(entry)
+            });
             json!({"provider":group.id(),"name":name,"display":display,"entries":entries})
         })
         .collect();
@@ -354,17 +360,27 @@ fn merge_credits(snapshots: &[&QuotaSnapshot]) -> Vec<Value> {
         .collect()
 }
 
-/// Drops the provider's hidden windows and lists its primary window first,
-/// flagged `primary`. The primary window stays even when it is also hidden.
-fn arrange(windows: &mut Value, choice: &QuotaWindows) {
-    let Some(list) = windows.as_array_mut() else {
+fn has_lines(entry: &Value) -> bool {
+    ["windows", "credits"]
+        .iter()
+        .any(|lines| entry[lines].as_array().is_some_and(|l| !l.is_empty()))
+}
+
+/// Drops an entry's hidden windows and credits and lists its primary window
+/// first, flagged `primary`. The primary stays even when it is also hidden.
+fn arrange(entry: &mut Value, choice: &QuotaWindows) {
+    let primary = choice.primary.as_deref();
+    let shown = |line: &Value| {
+        let id = line["id"].as_str().unwrap_or_default();
+        Some(id) == primary || !choice.hidden.contains(id)
+    };
+    if let Some(credits) = entry["credits"].as_array_mut() {
+        credits.retain(shown);
+    }
+    let Some(list) = entry["windows"].as_array_mut() else {
         return;
     };
-    let primary = choice.primary.as_deref();
-    list.retain(|window| {
-        let id = window["id"].as_str().unwrap_or_default();
-        Some(id) == primary || !choice.hidden.contains(id)
-    });
+    list.retain(shown);
     if let Some(index) = list
         .iter()
         .position(|window| primary.is_some() && window["id"].as_str() == primary)
@@ -712,6 +728,89 @@ mod tests {
         assert_eq!(entry["windows"][0]["remaining_percent"], 75.0);
         assert_eq!(entry["credits"][0]["reset_at"], "2027-01-01T00:00:00Z");
         assert_eq!(entry["credits"][0]["limit"], 20.0);
+    }
+
+    #[test]
+    fn a_route_hides_its_windows_and_credits() {
+        let router = |id: &str| {
+            let mut account = summary(id, SubscriptionProvider::OpenaiCompatible, "ready");
+            account.route = Some("openrouter".into());
+            account.base_url = Some("https://openrouter.ai/api/v1".into());
+            account
+        };
+        let reading = |id: &str| {
+            // The daily allowance goes out as a window and as a credit.
+            snapshot(
+                id,
+                vec![quota_window("openrouter-free-daily", Some(100.0), None)],
+                vec![
+                    quota_credit("openrouter-key", None, None),
+                    quota_credit("openrouter-free-daily", Some(1000.0), Some(1000.0)),
+                ],
+            )
+        };
+        let accounts = vec![
+            summary("claude", SubscriptionProvider::Claude, "ready"),
+            router("router"),
+        ];
+        let snapshots = vec![
+            snapshot(
+                "claude",
+                vec![quota_window("seven-day", Some(70.0), None)],
+                vec![quota_credit("claude-extra-usage", Some(5.0), None)],
+            ),
+            reading("router"),
+        ];
+        let view_of = |choices: &[(&str, &[&str])], snapshots: Vec<QuotaSnapshot>| {
+            let mut settings = Settings::default();
+            for (pool, hidden) in choices {
+                settings.quota_windows.insert(
+                    (*pool).into(),
+                    QuotaWindows {
+                        hidden: hidden.iter().map(|id| (*id).into()).collect(),
+                        primary: None,
+                    },
+                );
+            }
+            assert!(settings.validate().is_ok());
+            overview(
+                accounts.clone(),
+                snapshots,
+                &settings,
+                "2026-12-28T12:00:00Z".into(),
+            )
+        };
+        let view = |choices: &[(&str, &[&str])]| view_of(choices, snapshots.clone());
+
+        let value = view(&[("openrouter", &["openrouter-free-daily"])]);
+        let entry = &value["providers"][1]["entries"][0];
+        assert_eq!(entry["windows"], json!([]));
+        assert_eq!(entry["credits"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["credits"][0]["id"], "openrouter-key");
+
+        // An endpoint with every line hidden leaves its route, which stays.
+        let value = view(&[("openrouter", &["openrouter-free-daily", "openrouter-key"])]);
+        assert_eq!(value["providers"][1]["provider"], "openrouter");
+        assert_eq!(value["providers"][1]["entries"], json!([]));
+
+        // One that could not be read says so, whatever is hidden; one whose
+        // reading found no line does not.
+        let mut unread = snapshot("router", vec![], vec![]);
+        let hidden = [("openrouter", &["openrouter-free-daily"][..])];
+        for (error, choices) in [(true, &hidden[..]), (false, &hidden), (false, &[])] {
+            unread.error = error.then(|| "upstream unavailable".into());
+            let value = view_of(choices, vec![unread.clone()]);
+            let entries = value["providers"][1]["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), usize::from(error));
+        }
+
+        // A subscription hides its credits too, and stays listed when empty:
+        // Boite reads from its presence that the pool is served.
+        let value = view(&[("claude", &["seven-day", "claude-extra-usage"])]);
+        let claude = &value["providers"][0];
+        assert_eq!(claude["provider"], "claude");
+        assert_eq!(claude["entries"][0]["windows"], json!([]));
+        assert_eq!(claude["entries"][0]["credits"], json!([]));
     }
 
     #[test]

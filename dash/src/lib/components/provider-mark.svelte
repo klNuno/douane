@@ -13,8 +13,9 @@
 	import meta from '$lib/assets/providers/meta.svg';
 	import mistral from '$lib/assets/providers/mistral.svg';
 	import openrouter from '$lib/assets/providers/openrouter.svg';
+	import fireworks from '$lib/assets/providers/fireworks.svg';
 	let { provider, size = 20 }: { provider: string; size?: number } = $props();
-	const logos: Record<string,string> = { claude,codex,openai,opencode_go:go,opencode:go,xai,grok:xai,antigravity,gemini,google:gemini,kimi,qwen,copilot,meta,mistral,openrouter };
+	const logos: Record<string,string> = { claude,codex,openai,opencode_go:go,opencode:go,xai,grok:xai,antigravity,gemini,google:gemini,kimi,qwen,copilot,meta,mistral,openrouter,fireworks };
 	let logo = $derived(logos[provider]);
 </script>
 

@@ -43,13 +43,16 @@ impl QuotaService {
                 .ok_or(SubscriptionError::Transport)?;
             format!("{origin}{}", reqwest::Url::parse(url).unwrap().path())
         };
-        let result = send_json(
-            self.billing_client
-                .get(url)
-                .bearer_auth(&account.access_token),
-        )
-        .await;
+        let request = self
+            .billing_client
+            .get(url)
+            .bearer_auth(&account.access_token);
+        let result = match api {
+            BillingApi::Nexus => self.fetch_nexus(account, request).await,
+            _ => send_json(request).await,
+        };
         let billing = match (api, result) {
+            // The key may not read the budget.
             (BillingApi::Mistral, Err(SubscriptionError::Upstream(403))) => Default::default(),
             (_, result) => api.parse(
                 &result?,
@@ -65,6 +68,41 @@ impl QuotaService {
             organization_id: None,
             received: time::OffsetDateTime::now_utc(),
         })
+    }
+
+    /// A Nexus plan belongs to a user of the Fireworks account: the key names
+    /// its owner, whose user record gives the address of the plan's usage.
+    /// Fireworks' own setup CLI reads it with the same three requests.
+    async fn fetch_nexus(
+        &self,
+        account: &AccountCredential,
+        verify: reqwest::RequestBuilder,
+    ) -> Result<Value, SubscriptionError> {
+        let owner = verify
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|_| SubscriptionError::Transport)?;
+        if !owner.status().is_success() {
+            return Err(SubscriptionError::Upstream(owner.status().as_u16()));
+        }
+        let (house, email) = nexus_owner(owner.headers()).ok_or(SubscriptionError::Unsupported)?;
+        let read = |url| {
+            send_json(
+                self.billing_client
+                    .get(url)
+                    .bearer_auth(&account.access_token),
+            )
+        };
+        let users = nexus_users_url(owner.url(), &house, &email)
+            .ok_or(SubscriptionError::InvalidResponse)?;
+        let plan = nexus_plan_url(owner.url(), &house, &read(users).await?)
+            .ok_or(SubscriptionError::Unsupported)?;
+        match read(plan).await {
+            // The user has no plan.
+            Err(SubscriptionError::Upstream(404)) => Ok(json!({})),
+            usage => usage,
+        }
     }
 
     pub(super) async fn fetch(

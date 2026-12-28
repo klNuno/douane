@@ -7,6 +7,7 @@ pub(super) enum BillingApi {
     OpenRouter,
     Refuseless,
     Mistral,
+    Nexus,
 }
 
 impl BillingApi {
@@ -25,6 +26,7 @@ impl BillingApi {
             ("openrouter.ai", "/api/v1") => Some(Self::OpenRouter),
             ("api.refuseless.com", "/v1") => Some(Self::Refuseless),
             ("api.mistral.ai", "/v1") => Some(Self::Mistral),
+            ("api.fireworks.ai", "/inference/v1") => Some(Self::Nexus),
             _ => None,
         }
     }
@@ -34,6 +36,8 @@ impl BillingApi {
             Self::OpenRouter => "https://openrouter.ai/api/v1/key",
             Self::Refuseless => "https://api.refuseless.com/v1/credits",
             Self::Mistral => "https://api.mistral.ai/v1/billing/budget",
+            // Names the key's owner, whose plan `nexus_plan_url` reads.
+            Self::Nexus => "https://api.fireworks.ai/verifyApiKey",
         }
     }
 
@@ -43,6 +47,7 @@ impl BillingApi {
             Self::OpenRouter => "OpenRouter",
             Self::Refuseless => "Refuseless",
             Self::Mistral => "Mistral",
+            Self::Nexus => "Nexus",
         }
     }
 
@@ -58,6 +63,12 @@ impl BillingApi {
             Self::OpenRouter => openrouter(&response["data"], observed)?,
             Self::Refuseless => refuseless(response)?,
             Self::Mistral => mistral(response, vibe)?,
+            Self::Nexus => {
+                return Ok(Billing {
+                    windows: nexus(response)?,
+                    credits: vec![],
+                });
+            }
         };
         Ok(Billing::from(credits))
     }
@@ -321,6 +332,89 @@ fn mistral(response: &Value, vibe: bool) -> Result<Vec<QuotaCredits>, Subscripti
     Ok(vec![entry])
 }
 
+/// The account and email behind a Fireworks key, from the headers of
+/// `verifyApiKey`. A service account's key has no email, hence no plan.
+pub(super) fn nexus_owner(headers: &reqwest::header::HeaderMap) -> Option<(String, String)> {
+    let read = |name| {
+        let value = headers.get(name)?.to_str().ok()?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let account = read("x-fireworks-account-id")?;
+    let account = account.strip_prefix("accounts/").unwrap_or(&account);
+    let email = read("x-fireworks-developer-email")?;
+    // The email goes between quotes in the users filter.
+    (!email.contains(['"', '\\'])).then(|| (account.to_owned(), email))
+}
+
+/// The account's users with that email: `nexus_plan_url` wants exactly one.
+pub(super) fn nexus_users_url(
+    verify: &reqwest::Url,
+    account: &str,
+    email: &str,
+) -> Option<reqwest::Url> {
+    let mut url = nexus_url(verify, &["v1", "accounts", account, "users"])?;
+    url.query_pairs_mut()
+        .append_pair("filter", &format!("email=\"{email}\""))
+        .append_pair("pageSize", "2");
+    Some(url)
+}
+
+pub(super) fn nexus_plan_url(
+    verify: &reqwest::Url,
+    account: &str,
+    users: &Value,
+) -> Option<reqwest::Url> {
+    let [user] = users["users"].as_array()?.as_slice() else {
+        return None;
+    };
+    let user = user["name"]
+        .as_str()?
+        .strip_prefix("accounts/")?
+        .strip_prefix(account)?
+        .strip_prefix("/users/")?;
+    nexus_url(
+        verify,
+        &["v1", "accounts", account, "users", user, "nexusPlanUsage"],
+    )
+}
+
+/// Each part is one path segment, whatever characters Fireworks put in it.
+fn nexus_url(verify: &reqwest::Url, path: &[&str]) -> Option<reqwest::Url> {
+    if path.iter().any(|part| matches!(*part, "" | "." | "..")) {
+        return None;
+    }
+    let mut url = verify.clone();
+    url.path_segments_mut().ok()?.clear().extend(path);
+    Some(url)
+}
+
+/// The two limits of a Fireworks Nexus plan. Fireworks tells no reset date
+/// for them. Their ids are not those of account-wide windows: a spent limit
+/// shows, Fireworks' own refusal pauses routing.
+fn nexus(response: &Value) -> Result<Vec<QuotaWindow>, SubscriptionError> {
+    if !response.is_object() {
+        return Err(SubscriptionError::InvalidResponse);
+    }
+    let limits = [
+        ("nexus-five-hour", "5 hours", "rollingWindow"),
+        ("nexus-monthly", "Monthly", "monthly"),
+    ];
+    Ok(limits
+        .into_iter()
+        .filter_map(|(id, label, field)| {
+            let used = response[field]["usedPercent"].as_f64()?.clamp(0.0, 100.0);
+            Some(QuotaWindow {
+                id: id.into(),
+                label: label.into(),
+                remaining_percent: Some(100.0 - used),
+                reset_at: None,
+                used: Some(used),
+                limit: Some(100.0),
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +511,79 @@ mod tests {
         let (credit, windows) = cap(Value::Null, json!({"usage": 6}));
         assert_eq!(credit, None);
         assert!(windows.is_empty());
+    }
+
+    #[test]
+    fn a_nexus_plan_shows_the_limits_it_reports() {
+        let read = |response: Value| {
+            BillingApi::Nexus
+                .parse(&response, OffsetDateTime::UNIX_EPOCH, false)
+                .unwrap()
+                .windows
+                .into_iter()
+                .map(|window| (window.id, window.remaining_percent))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(json!({
+                "name": "accounts/a/users/u/nexusPlanUsage",
+                "monthly": {"usedPercent": 100.4}, "rollingWindow": {"usedPercent": 45.5},
+                "overageStatus": "OVERAGE_STATUS_ACTIVE"
+            })),
+            [
+                ("nexus-five-hour".to_owned(), Some(54.5)),
+                ("nexus-monthly".to_owned(), Some(0.0)),
+            ]
+        );
+        // No session limit is running, or no plan at all.
+        assert_eq!(
+            read(json!({"monthly": {"usedPercent": 10}, "rollingWindow": null})),
+            [("nexus-monthly".to_owned(), Some(90.0))]
+        );
+        assert!(read(json!({"monthly": null})).is_empty());
+        assert!(nexus(&json!([])).is_err());
+    }
+
+    #[test]
+    fn a_nexus_plan_is_read_only_for_the_keys_one_owner() {
+        let verify = reqwest::Url::parse(BillingApi::Nexus.url()).unwrap();
+        let headers = |account: &str, email: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("x-fireworks-account-id", account.parse().unwrap());
+            headers.insert("x-fireworks-developer-email", email.parse().unwrap());
+            headers
+        };
+        let owner = Some(("house".to_owned(), "me@example.com".to_owned()));
+        assert_eq!(nexus_owner(&headers("house", "me@example.com")), owner);
+        assert_eq!(
+            nexus_owner(&headers("accounts/house", "me@example.com")),
+            owner
+        );
+        assert_eq!(nexus_owner(&headers("house", "")), None);
+        assert_eq!(nexus_owner(&headers("house", "a\" OR email!=\"")), None);
+
+        let plan = |users: Value| {
+            nexus_plan_url(&verify, "house", &json!({ "users": users })).map(String::from)
+        };
+        assert_eq!(
+            plan(json!([{"name": "accounts/house/users/me"}])).as_deref(),
+            Some("https://api.fireworks.ai/v1/accounts/house/users/me/nexusPlanUsage")
+        );
+        // A name never leaves its own path segment.
+        assert_eq!(
+            plan(json!([{"name": "accounts/house/users/me/../you?x"}])).as_deref(),
+            Some(
+                "https://api.fireworks.ai/v1/accounts/house/users/me%2F..%2Fyou%3Fx/nexusPlanUsage"
+            )
+        );
+        for refused in [
+            json!([]),
+            json!([{"name": "accounts/other/users/me"}]),
+            json!([{"name": "accounts/house/users/.."}]),
+            json!([{"name": "accounts/house/users/a"}, {"name": "accounts/house/users/b"}]),
+        ] {
+            assert_eq!(plan(refused.clone()), None, "{refused}");
+        }
     }
 
     #[test]
