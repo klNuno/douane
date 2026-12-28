@@ -12,6 +12,7 @@ mod openai_reasoning;
 mod openrouter;
 mod prompt_cache;
 pub mod quota_history;
+pub mod quota_logo;
 pub mod quota_view;
 mod refusal;
 pub mod relay;

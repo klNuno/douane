@@ -38,6 +38,13 @@ keep_fable = false
 [settings.quota_windows]
 # claude = { hidden = ["seven-day-opus"], primary = "five-hour" }
 
+# The name and logo /v1/quotas gives a provider or a custom route instead of
+# Douane's own. A logo is a data: URL of an SVG, PNG or WebP image, 48 KiB at
+# most; "light" is for light backgrounds, when the other would not show there.
+[settings.quota_identity]
+# claude = { name = "Claude studio" }
+# openrouter = { logo = { dark = "data:image/png;base64,...", light = "data:image/png;base64,..." } }
+
 # Account ids in the order the "manual" strategy spends them, per provider.
 [settings.account_order]
 # claude = ["first-account-id", "second-account-id"]

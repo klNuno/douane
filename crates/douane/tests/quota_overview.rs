@@ -288,3 +288,58 @@ async fn quota_windows_persist_and_reject_bad_ids() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(settings["quota_windows"], json!({}));
 }
+
+#[tokio::test]
+async fn a_quota_name_and_logo_persist_and_reject_what_a_client_cannot_draw() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("douane.toml");
+    let app = douane::router(state(directory.path(), Some(path.clone())));
+    let svg = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+    let choice = json!({
+        "claude":{"name":"Claude studio","logo":null},
+        "openrouter":{"name":null,"logo":{"dark":svg,"light":svg}}
+    });
+    let (status, settings) = send(&app, patch_settings(json!({"quota_identity":choice}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["quota_identity"], choice);
+    let saved = Config::load(&path).unwrap().settings;
+    let claude = saved.quota_identity("claude").unwrap();
+    assert_eq!(claude.name.as_deref(), Some("Claude studio"));
+    let logo = saved.quota_identity("openrouter").unwrap().logo.as_ref();
+    assert_eq!(logo.unwrap().light.as_deref(), Some(svg));
+
+    // An SVG of so many bytes in base64, 4 characters for each 3 spaces.
+    let svg_of = |spaces: usize| format!("{}{}", svg.replace("4=", "4g"), "ICAg".repeat(spaces));
+    let large = svg_of(12 * 1024);
+    let full = json!({"logo":{"dark":svg_of(10 * 1024)}});
+    let many: serde_json::Map<_, _> = (0..13).map(|n| (format!("r{n}"), full.clone())).collect();
+    for (invalid, reason) in [
+        (json!({"anthropic":{"name":"A"}}), "provider or route"),
+        (json!({"claude":{"name":""}}), "characters"),
+        (json!({"claude":{"name":" Claude"}}), "characters"),
+        (json!({"claude":{"name":"a\nb"}}), "characters"),
+        (json!({"claude":{"name":"x".repeat(81)}}), "characters"),
+        (
+            json!({"claude":{"logo":{"dark":"https://example.com/a.svg"}}}),
+            "data: URL",
+        ),
+        (
+            json!({"claude":{"logo":{"dark":svg,"light":"data:image/png;base64,AAAA"}}}),
+            "data: URL",
+        ),
+        (json!({"claude":{"logo":{"dark":large}}}), "data: URL"),
+        (json!(many), "together"),
+        (json!({"claude":{"icon":svg}}), "invalid settings"),
+    ] {
+        let (status, body) = send(&app, patch_settings(json!({"quota_identity":invalid}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains(reason), "{body}");
+    }
+
+    // Without any choice the file has no trace of the key, which a version
+    // that does not know it would refuse.
+    let (status, _) = send(&app, patch_settings(json!({"quota_identity":{}}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(!file.contains("quota_identity"));
+}

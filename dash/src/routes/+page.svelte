@@ -22,7 +22,7 @@
 	import RiskNotice from '$lib/components/risk-notice.svelte';
 	import { acceptRisk, riskAccepted } from '$lib/risk';
 	import DouaneMark from '$lib/components/douane-mark.svelte';
-	import { management, formatDate, importErrors, type Account, type Quota, type Provider, type AutoModel, type Model, type ModelListing, type Call, type HistoryFilter, type Status, type Settings, type QuotaDisplay, type QuotaWindowChoice, type ReserveWindow, type EndpointPatch, type ClientsReport } from '$lib/management';
+	import { management, formatDate, importErrors, type Account, type Quota, type Provider, type AutoModel, type Model, type ModelListing, type Call, type HistoryFilter, type Status, type Settings, type QuotaDisplay, type QuotaIdentity, type QuotaWindowChoice, type ReserveWindow, type EndpointPatch, type ClientsReport } from '$lib/management';
 	import LanguageSetting from '$lib/components/language-setting.svelte';
 	import { t, type StringKey } from '$lib/i18n.svelte';
 	const groups: { label: StringKey; items: { id: string; label: StringKey; icon: typeof Gauge }[] }[] = [
@@ -185,6 +185,11 @@
 		if (choice.hidden?.length || choice.primary) next[provider] = { hidden: choice.hidden ?? [], primary: choice.primary ?? null }; else delete next[provider];
 		await mutate('settings', () => management.settingsSave({ quota_windows: next }), t('notice.windowsSaved'));
 	}
+	function setQuotaIdentity(pool: string, identity: QuotaIdentity) {
+		const next = { ...settings?.quota_identity };
+		if (identity.name || identity.logo) next[pool] = identity; else delete next[pool];
+		return mutate('settings', () => management.settingsSave({ quota_identity: next }), t('notice.identitySaved'));
+	}
 	async function rename(account: Account, name: string) {
 		if (busy) throw new Error(t('notice.busy'));
 		busy = 'rename';
@@ -236,7 +241,7 @@
 			{#if notice}<div class="notice success" role="status">{notice}<button class="icon-button" onclick={() => notice = ''} aria-label={t('page.dismissNotice')}><X size={14}/></button></div>{/if}
 			{#if loading && !accounts.length}<div class="loading-state" role="status"><RefreshCw size={18} class="spinning"/><span>{t('page.loading')}</span></div>{/if}
 			{#if screen === 'quotas'}<QuotasView stale={!!errors.quotas || !!errors.accounts} setup={() => navigate('quickstart')} {accounts} {hiddenAccountIds} {quotas} {providers} {busy} {settings} {refresh} resetUpdated={() => load(true)} manageAccounts={() => navigate('accounts')}/>
-			{:else if screen === 'accounts'}<AccountsView {accounts} {hiddenAccountIds} {quotas} {settings} {providers} {refresh} {setQuotaDisplay} {setQuotaWindows} {busy} {rename} {setReserve} {updateEndpoint} connect={() => connectOpen = true} {importFiles} toggle={(account) => mutate('account',() => management.setAccountEnabled(account.id,!account.enabled),t(account.enabled ? 'notice.accountDisabled' : 'notice.accountEnabled'))} {toggleAccountVisibility} remove={(account) => mutate('account',() => management.deleteAccount(account.id),t('notice.accountDeleted'))}/>
+			{:else if screen === 'accounts'}<AccountsView {accounts} {hiddenAccountIds} {quotas} {settings} {providers} {refresh} {setQuotaDisplay} {setQuotaWindows} {setQuotaIdentity} {busy} {rename} {setReserve} {updateEndpoint} connect={() => connectOpen = true} {importFiles} toggle={(account) => mutate('account',() => management.setAccountEnabled(account.id,!account.enabled),t(account.enabled ? 'notice.accountDisabled' : 'notice.accountEnabled'))} {toggleAccountVisibility} remove={(account) => mutate('account',() => management.deleteAccount(account.id),t('notice.accountDeleted'))}/>
 			{:else if screen === 'clients'}<ClientsView activity={id => navigate('activity', id)} report={clients} {accounts} {busy} updated={async (message) => { await load(true); notice = message; }}/>
 			{:else if screen === 'settings'}{#if settings}<SettingsView clients={clients?.clients.map(c => c.id) ?? []} {settings} {providers} {accounts} {quotas} {busy} restore={restoreBackup} save={(next) => mutate('settings',() => management.settingsSave(next),t('notice.settingsSaved'))}/>{:else}<div class="page-heading"><div><h1>{t('nav.settings')}</h1><p class="page-description">{t('page.settingsUnavailable')}</p></div></div><LanguageSetting/>{/if}
 			{:else if screen === 'models'}<ModelsView {models} {autos} listings={modelListings} {accounts} {busy} {navigate} toggleModel={(model) => mutate('model',() => management.setModelEnabled(model.id,model.enabled === false),t('notice.modelUpdated'))} setModels={(ids, enabled) => mutate('models',() => management.setModelsEnabled(ids,enabled),t('notice.modelsUpdated', { count: ids.length }))} refreshModels={(pool) => mutate(`models:${pool ?? '*'}`,() => management.refreshModels(pool))} saveAuto={(auto) => mutate('auto',() => management.saveAutoModel(auto))} autoUpdated={(message) => mutate('auto',async () => {},message)}/>

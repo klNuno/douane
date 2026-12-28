@@ -51,9 +51,9 @@ jobs:
           # A workflow change can break any job, so it runs them all.
           any() { if [[ "$workflows" == true ]]; then echo true; else match "$1"; fi; }
           {
-            echo "rust=$(any '^(Cargo\.(toml|lock)|crates/|dash/build/)')"
+            echo "rust=$(any '^(Cargo\.(toml|lock)|crates/|dash/build/|dash/src/lib/assets/providers/)')"
             echo "dashboard=$(any '^dash/')"
-            echo "image=$(any '^(Cargo\.(toml|lock)|crates/|dash/build/|Dockerfile|\.dockerignore|docker/|LICENSE)')"
+            echo "image=$(any '^(Cargo\.(toml|lock)|crates/|dash/build/|dash/src/lib/assets/providers/|Dockerfile|\.dockerignore|docker/|LICENSE)')"
             # Release executables build for workflow and dependency changes.
             echo "binaries=$(any '^Cargo\.(toml|lock)$|^crates/[^/]+/Cargo\.toml$')"
             echo "workflows=$workflows"

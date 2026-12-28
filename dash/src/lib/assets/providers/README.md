@@ -10,6 +10,7 @@ Static SVG brand marks bundled with the dashboard. No package or runtime CDN is 
 | OpenCode Go | `opencode-go.svg` | [Official OpenCode dark logo](https://github.com/anomalyco/opencode/blob/dev/packages/console/app/src/asset/brand/opencode-logo-dark.svg), published in [brand assets](https://opencode.ai/brand) | [MIT](https://github.com/anomalyco/opencode/blob/dev/LICENSE); official OpenCode symbol, original colors. |
 | Grok / xAI | `xai.svg` | [LobeHub 1.95.1, Grok](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/grok.svg) | MIT library asset; white Grok symbol. |
 | Antigravity | `antigravity.svg` | [Official Google white icon](https://antigravity.google/assets/image/brand/antigravity-icon__white.svg), listed in [press assets](https://antigravity.google/press) | Google brand asset, not MIT; retain Google's [brand guidelines](https://about.google/brand-resource-center/guidance/). Unmodified white icon, distinct from Gemini. |
+| Antigravity | `antigravity-color.svg` | [Official Google full-color icon](https://antigravity.google/assets/image/brand/antigravity-icon__full-color.svg), listed in [press assets](https://antigravity.google/press) | Google brand asset, not MIT; same guidelines. Unmodified; sent to clients, whose background may be light. |
 | Gemini | `gemini.svg` | [LobeHub 1.95.1, Gemini color](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/gemini-color.svg) | MIT library asset; original multicolor star. |
 | Kimi | `kimi.svg` | [LobeHub 1.95.1, Kimi color](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/kimi-color.svg) | MIT library asset; original white K and blue dot, transparent background. |
 | GitHub Copilot | `copilot.svg` | [LobeHub 1.95.1, GithubCopilot](https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/githubcopilot.svg) | MIT library asset; white monochrome variant. |
@@ -28,6 +29,8 @@ OpenAI-compatible is a protocol category, not a provider brand. Use a neutral co
 Use the files as transparent images, normally at 24 px. The white monochrome variants remain visible when loaded through an image element on dark navy surfaces; they do not rely on inherited currentColor. Preserve the color marks rather than applying a hue or inversion filter. Codex uses the OpenAI provider mark. Antigravity retains its official padding; a 24-28 px image produces an approximately 18-21 px visible symbol.
 
 Paths, gradients and view boxes were preserved. The library marks only lose presentation-only inline layout styles and change 1em dimensions to 24 px. Monochrome currentColor fills are fixed to white for external image rendering. OpenCode's dark logo and Antigravity's white icon preserve their official SVG shapes and colors. No image tracing, generated artwork, scripts, external references or embedded raster images are included.
+
+`/v1/quotas` sends these files to clients (`crates/douane/src/quota_logo.rs`). For a light background it changes the white fills to black or to the service's own dark color, and the two grays of OpenCode to those of its official light logo.
 
 ## MIT notices for the library and OpenCode assets
 

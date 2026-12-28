@@ -16,6 +16,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 # The dashboard is compiled in the repository and embedded by the build.
 COPY dash/build dash/build
+# The marks /v1/quotas sends are those of the dashboard.
+COPY dash/src/lib/assets/providers dash/src/lib/assets/providers
 RUN cargo build --release --locked --bin douane --bin douanectl \
     && mkdir -p /out/data \
     && cp target/release/douane target/release/douanectl /out/
