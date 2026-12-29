@@ -90,6 +90,19 @@ test('a route lists each quota it reports once, to hide from Boite', async () =>
   assert.doesNotMatch(body, /In Boite \/ clients/);
 });
 
+test('a pool shows the name and logo its owner gave it in Boite', async () => {
+  const { default: QuotaIdentity } = await server.ssrLoadModule('/src/lib/components/quota-identity.svelte');
+  const draw = (saved) => render(QuotaIdentity, { props: { id: 'openrouter', mark: 'openrouter', saved, busy: '', save: async () => true } }).body;
+  const own = draw({ name: 'Router', logo: { dark: 'data:image/png;base64,AAAA' } });
+  assert.match(own, /src="data:image\/png;base64,AAAA"/);
+  assert.match(own, /value="Router"/);
+  assert.match(own, /Logo on a light background/);
+  assert.match(own, /Default name and logo/);
+  const usual = draw(undefined);
+  assert.match(usual, /class="provider-mark/);
+  assert.doesNotMatch(usual, /Logo on a light background|Default name and logo/);
+});
+
 test('a budget in any ISO currency reads as money', async () => {
   const { creditValue } = await server.ssrLoadModule('/src/lib/management.ts');
   assert.match(creditValue(45, 'EUR'), /€/);

@@ -137,7 +137,7 @@ On **Set up a tool**, choose Boite, Claude Code or an OpenAI-compatible client. 
 | OpenAI-compatible tools | Base URL `http://127.0.0.1:8787/v1`, API key: a client key `dk_...`, a model id from `/v1/models` |
 | Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` (no `/v1`), `ANTHROPIC_AUTH_TOKEN=dk_...` |
 | Grok CLI | `XAI_API_KEY=dk_...`, `GROK_MODELS_BASE_URL` and `GROK_XAI_API_BASE_URL` set to `http://127.0.0.1:8787/v1`, `GROK_MODELS_LIST_URL=http://127.0.0.1:8787/v1/models?provider=xai&ids=upstream` |
-| [Boite](https://github.com/mtsu-dev/boite) | Subscription proxy set to the dashboard URL, and its key field to a client key: Boite lists the models and draws each account's quota bars from `/v1/quotas`, without those switched off under **Accounts > Quotas in Boite** |
+| [Boite](https://github.com/mtsu-dev/boite) | Subscription proxy set to the dashboard URL, and its key field to a client key: Boite lists the models and draws each account's quota bars from `/v1/quotas`, with the names and logos douane gives them. **Accounts > Quotas in Boite** changes a name or a logo and switches quotas off |
 
 For the Grok CLI, a session saved by `grok login` takes precedence over the key; set `GROK_AUTH_PATH` to a missing file to keep it out.
 
@@ -149,7 +149,7 @@ If clients reach the API at a different address than the dashboard (a reverse pr
 | --- | --- |
 | `GET /health` | Service health |
 | `GET /v1/models` | Available models, Antigravity's left out; `?provider=xai,claude` filters, `&ids=upstream` lists provider-native ids in the provider's order |
-| `GET /v1/quotas` | Quotas per provider, per account or averaged, for client status bars |
+| `GET /v1/quotas` | Quotas per provider, per account or averaged, each provider with its [name and logo](#names-and-logos), for client status bars |
 | `POST /v1/chat/completions` | Chat Completions, streaming included |
 | `POST /v1/messages` | Anthropic Messages, streaming included |
 | `POST /v1/messages/count_tokens` | Claude token counting, relayed to the provider |
@@ -328,6 +328,18 @@ douanectl client list
 ```
 
 In Boite, paste the key in the subscription proxy settings.
+
+### Names and logos
+
+Each provider or custom route in `/v1/quotas` comes with a `name` and a `logo`, so a client draws what it receives without knowing any service:
+
+```json
+{"provider": "codex", "name": "Codex", "logo": {"dark": "data:image/svg+xml;base64,...", "light": "data:image/svg+xml;base64,..."}, "display": "accounts", "entries": []}
+```
+
+`dark` is the image for a dark background. `light` is there when that image would not show on a light one. `logo` is `null` when douane has none. `provider` never changes, whatever the name.
+
+Change both under **Accounts > Quotas in Boite**, or with `quota_identity` in the settings. An image is an SVG, PNG or WebP file as a `data:` URL of 48 KiB at most, 512 KiB for all of them. Boite leaves out a PNG or WebP over 2048 pixels a side; the dashboard makes a large image smaller by itself. douane 0.4.3 and earlier refuse a configuration file that holds `quota_identity`: before going back to one, clear every name and logo with `PATCH /admin/api/settings` and `{"quota_identity": {}}`.
 
 ## Security and data
 

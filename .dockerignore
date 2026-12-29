@@ -7,4 +7,9 @@
 !dash/
 !dash/build/
 !dash/build/**
+!dash/src/
+!dash/src/lib/
+!dash/src/lib/assets/
+!dash/src/lib/assets/providers/
+!dash/src/lib/assets/providers/**
 **/target

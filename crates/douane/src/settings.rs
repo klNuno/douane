@@ -78,6 +78,10 @@ pub struct Settings {
     /// Which windows and credits `/v1/quotas` shows for each provider or
     /// custom endpoint route, and the window shown first.
     pub quota_windows: BTreeMap<String, QuotaWindows>,
+    /// The name and logo `/v1/quotas` gives each provider or custom endpoint
+    /// route instead of Douane's own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub quota_identity: BTreeMap<String, QuotaIdentity>,
     /// Show the optional provider consumption pace on the dashboard.
     pub show_provider_pace: bool,
     /// How much each plan counts in the dashboard's pool and pace, by
@@ -131,8 +135,30 @@ pub struct QuotaWindows {
     pub primary: Option<String>,
 }
 
+/// How a group of `/v1/quotas` presents itself, where its owner chose it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuotaIdentity {
+    pub name: Option<String>,
+    pub logo: Option<QuotaLogo>,
+}
+
+/// A logo as `data:` URLs (SVG, PNG or WebP).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaLogo {
+    /// The image for a dark background, and for every one without `light`.
+    pub dark: String,
+    /// The image for a light background, when the other would not show there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+}
+
 const MAX_WINDOW_ID: usize = 80;
 const MAX_HIDDEN_WINDOWS: usize = 64;
+const MAX_IDENTITY_NAME: usize = 80;
+/// All custom images together: a client refuses an answer over 1 MiB.
+const MAX_LOGOS: usize = 512 * 1024;
 
 fn window_id(id: &str) -> bool {
     !id.trim().is_empty()
@@ -165,6 +191,7 @@ impl Default for Settings {
             default_provider: None,
             quota_display: BTreeMap::new(),
             quota_windows: BTreeMap::new(),
+            quota_identity: BTreeMap::new(),
             api_credits: BTreeMap::new(),
             show_provider_pace: false,
             plan_weights: BTreeMap::new(),
@@ -277,12 +304,14 @@ impl Settings {
         }) {
             bail!("unknown quota display provider");
         }
-        if self.quota_windows.keys().any(|p| {
+        let unknown_pool = |p: &String| {
             crate::subscriptions::SubscriptionProvider::parse(p).map(|p| p.as_str()) != Some(p)
                 && !crate::subscriptions::valid_route(p)
-        }) {
+        };
+        if self.quota_windows.keys().any(unknown_pool) {
             bail!("unknown quota windows provider or route");
         }
+        self.validate_quota_identity(unknown_pool)?;
         if self.plan_weights.keys().any(|p| {
             crate::subscriptions::SubscriptionProvider::parse(p).map(|p| p.as_str()) != Some(p)
         }) {
@@ -310,6 +339,38 @@ impl Settings {
         Ok(())
     }
 
+    fn validate_quota_identity(&self, unknown_pool: impl Fn(&String) -> bool) -> Result<()> {
+        let mut size = 0;
+        for (pool, identity) in &self.quota_identity {
+            if unknown_pool(pool) {
+                bail!("unknown quota identity provider or route");
+            }
+            if identity.name.as_deref().is_some_and(|name| {
+                name.trim() != name
+                    || name.is_empty()
+                    || name.chars().count() > MAX_IDENTITY_NAME
+                    || name.chars().any(char::is_control)
+            }) {
+                bail!("quota name of {pool}: write 1 to {MAX_IDENTITY_NAME} characters");
+            }
+            let logo = identity.logo.iter();
+            for image in logo.flat_map(|logo| [Some(&logo.dark), logo.light.as_ref()]) {
+                let Some(image) = image else { continue };
+                if !crate::quota_logo::is_image(image) {
+                    bail!(
+                        "quota logo of {pool}: give a data: URL of an SVG, PNG or WebP image, {} KiB at most",
+                        crate::quota_logo::MAX_IMAGE / 1024
+                    );
+                }
+                size += image.len();
+            }
+        }
+        if size > MAX_LOGOS {
+            bail!("quota logos take {} KiB at most together", MAX_LOGOS / 1024);
+        }
+        Ok(())
+    }
+
     pub fn free_before_reset_seconds(&self) -> i64 {
         i64::from(self.free_before_reset_hours) * 3600
     }
@@ -325,6 +386,11 @@ impl Settings {
     /// The choice for a provider's id or a custom endpoint's route.
     pub fn quota_windows(&self, id: &str) -> Option<&QuotaWindows> {
         self.quota_windows.get(id)
+    }
+
+    /// What its owner chose for a provider's id or a custom endpoint's route.
+    pub fn quota_identity(&self, id: &str) -> Option<&QuotaIdentity> {
+        self.quota_identity.get(id)
     }
 
     pub fn quota_display(

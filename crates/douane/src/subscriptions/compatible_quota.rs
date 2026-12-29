@@ -2,8 +2,9 @@ use super::{QuotaCredits, QuotaWindow, SubscriptionError, parse_timestamp, times
 use serde_json::Value;
 use time::OffsetDateTime;
 
+/// A custom endpoint's API whose billing Douane reads.
 #[derive(Clone, Copy)]
-pub(super) enum BillingApi {
+pub(crate) enum BillingApi {
     OpenRouter,
     Refuseless,
     Mistral,
@@ -11,7 +12,7 @@ pub(super) enum BillingApi {
 }
 
 impl BillingApi {
-    pub(super) fn for_base_url(base: Option<&str>) -> Option<Self> {
+    pub(crate) fn for_base_url(base: Option<&str>) -> Option<Self> {
         let url = reqwest::Url::parse(base?).ok()?;
         if url.scheme() != "https"
             || url.port().is_some()

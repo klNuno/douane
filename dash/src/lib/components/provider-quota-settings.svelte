@@ -2,10 +2,11 @@
 	import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
 	import Star from '@lucide/svelte/icons/star';
 	import ProviderMark from './provider-mark.svelte';
-	import { providerName, privateLabel, quotaLines, usageLabel, type Pool, type Quota, type Settings, type QuotaDisplay, type QuotaWindowChoice } from '$lib/management';
+	import QuotaIdentityEditor from './quota-identity.svelte';
+	import { providerName, privateLabel, quotaLines, usageLabel, type Pool, type Quota, type Settings, type QuotaDisplay, type QuotaIdentity, type QuotaWindowChoice } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
 	/** `pools`: the provider itself, or one per route for custom endpoints, which have no average. */
-	let { provider, pools, quotas, settings, busy, setQuotaDisplay, setQuotaWindows }: { provider: string; pools: Pool[]; quotas: Quota[]; settings: Settings | null; busy: string; setQuotaDisplay: (provider: string, display: QuotaDisplay) => Promise<void>; setQuotaWindows: (pool: string, choice: QuotaWindowChoice) => Promise<void> } = $props();
+	let { provider, pools, quotas, settings, busy, setQuotaDisplay, setQuotaWindows, setQuotaIdentity }: { provider: string; pools: Pool[]; quotas: Quota[]; settings: Settings | null; busy: string; setQuotaDisplay: (provider: string, display: QuotaDisplay) => Promise<void>; setQuotaWindows: (pool: string, choice: QuotaWindowChoice) => Promise<void>; setQuotaIdentity: (pool: string, identity: QuotaIdentity) => Promise<boolean> } = $props();
 	let open = $state(false);
 	let routes = $derived(provider === 'openai_compatible');
 	function display(id: string): QuotaDisplay { return settings?.quota_display?.[id] ?? 'accounts'; }
@@ -22,6 +23,7 @@
 			{@const current = choice(pool.id)}
 			{@const lines = quotaLines(pool.accounts, quotas)}
 			{#if routes}<h3 class="route-name"><ProviderMark provider={pool.mark} size={18}/>{privateLabel(pool.name)}</h3>{/if}
+			<QuotaIdentityEditor id={pool.id} mark={pool.mark} saved={settings.quota_identity?.[pool.id]} {busy} save={(identity) => setQuotaIdentity(pool.id, identity)}/>
 			{#each lines as line (line.id)}
 				{@const primary = current.primary === line.id}
 				{@const shown = primary || !current.hidden.includes(line.id)}
@@ -43,7 +45,7 @@
 	.windows-toggle[aria-expanded='true'] { border-color: var(--primary); color: var(--text); }
 	.window-choices { display: grid; gap: 4px; margin: 0 0 14px; padding: 10px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 	.window-choice { display: flex; align-items: center; gap: 14px; min-height: 48px; }
-	.window-choice+.window-choice { border-top: 1px solid var(--border); }
+	.window-choice { border-top: 1px solid var(--border); }
 	.route-name { display: flex; align-items: center; gap: 9px; margin: 14px 0 0; font-size: 15px; font-weight: 600; }
 	.route-name:first-child { margin-top: 4px; }
 	.window-name { flex: 1; min-width: 0; font-size: 16px; }

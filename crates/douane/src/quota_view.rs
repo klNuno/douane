@@ -5,9 +5,10 @@
 //! error categories already stored in snapshots and account summaries.
 
 use crate::{
-    settings::{QuotaDisplay, QuotaWindows, Settings},
+    quota_logo,
+    settings::{QuotaDisplay, QuotaLogo, QuotaWindows, Settings},
     subscriptions::{AccountSummary, QuotaCredits, QuotaSnapshot, QuotaWindow},
-    subscriptions::{SubscriptionProvider, billing_name, parse_timestamp, valid_route},
+    subscriptions::{BillingApi, SubscriptionProvider, parse_timestamp, valid_route},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -45,7 +46,7 @@ impl Group {
         let route = account.route.as_deref()?;
         (account.provider == SubscriptionProvider::OpenaiCompatible
             && valid_route(route)
-            && billing_name(account.base_url.as_deref()).is_some())
+            && BillingApi::for_base_url(account.base_url.as_deref()).is_some())
         .then(|| Self::Route(route.to_owned()))
     }
 
@@ -62,10 +63,7 @@ impl Group {
         match self {
             Self::Provider(provider) => provider_name(*provider).to_owned(),
             Self::Route(route) => {
-                let name = members
-                    .iter()
-                    .find_map(|(account, _)| billing_name(account.base_url.as_deref()))
-                    .unwrap_or("API");
+                let name = Self::api(members).map_or("API", BillingApi::name);
                 if name.eq_ignore_ascii_case(route) {
                     name.to_owned()
                 } else {
@@ -73,6 +71,20 @@ impl Group {
                 }
             }
         }
+    }
+
+    fn logo(&self, members: &[Member]) -> Option<QuotaLogo> {
+        match self {
+            Self::Provider(provider) => quota_logo::of_provider(*provider),
+            Self::Route(_) => Self::api(members).and_then(quota_logo::of_api),
+        }
+    }
+
+    /// The API a route's accounts are served by.
+    fn api(members: &[Member]) -> Option<BillingApi> {
+        members
+            .iter()
+            .find_map(|(account, _)| BillingApi::for_base_url(account.base_url.as_deref()))
     }
 
     fn rank(&self) -> (usize, String) {
@@ -126,7 +138,13 @@ pub fn overview(
             members.sort_by_cached_key(|(account, _)| {
                 (label(&account.name).to_lowercase(), account.id.clone())
             });
-            let name = group.name(&members);
+            let own = settings.quota_identity(group.id());
+            let name = own
+                .and_then(|own| own.name.clone())
+                .unwrap_or_else(|| group.name(&members));
+            let logo = own
+                .and_then(|own| own.logo.clone())
+                .or_else(|| group.logo(&members));
             // Averages are kept per subscription; a route shows its accounts
             // one by one.
             let provider = match &group {
@@ -138,7 +156,7 @@ pub fn overview(
                 .unwrap_or_default();
             let mut entries: Vec<Value> = match (display, provider) {
                 (QuotaDisplay::Average, Some(provider)) => {
-                    vec![average_entry(provider, &members, settings)]
+                    vec![average_entry(provider, &name, &members, settings)]
                 }
                 _ => members
                     .iter()
@@ -156,7 +174,7 @@ pub fn overview(
                 // judge the route's models by a subscription.
                 provider.is_some() || failed || has_lines(entry)
             });
-            json!({"provider":group.id(),"name":name,"display":display,"entries":entries})
+            json!({"provider":group.id(),"name":name,"logo":logo,"display":display,"entries":entries})
         })
         .collect();
     json!({"object":"quotas","updated_at":timestamp(Some(&updated_at)),"providers":providers})
@@ -180,7 +198,12 @@ fn account_entry(account: &AccountSummary, snapshot: Option<&QuotaSnapshot>) -> 
     })
 }
 
-fn average_entry(provider: SubscriptionProvider, members: &[Member], settings: &Settings) -> Value {
+fn average_entry(
+    provider: SubscriptionProvider,
+    name: &str,
+    members: &[Member],
+    settings: &Settings,
+) -> Value {
     let count = members.len();
     let statuses: Vec<_> = members.iter().map(|(account, _)| status(account)).collect();
     let overall = if statuses.contains(&"ready") {
@@ -235,7 +258,7 @@ fn average_entry(provider: SubscriptionProvider, members: &[Member], settings: &
         .map(|(_, value)| value);
     json!({
         "id": provider.as_str(),
-        "label": format!("{} · {count} {}", provider_name(provider), if count == 1 { "compte" } else { "comptes" }),
+        "label": format!("{name} · {count} {}", if count == 1 { "compte" } else { "comptes" }),
         "plan": plan,
         "accounts": count,
         "status": overall,
@@ -489,7 +512,10 @@ fn label(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{settings::Config, state::AppState};
+    use crate::{
+        settings::{Config, QuotaIdentity},
+        state::AppState,
+    };
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -563,11 +589,17 @@ mod tests {
         assert_eq!(entry["read_error"], Value::Null);
         let entry = average_entry(
             provider,
+            "Claude",
             &[(&account, Some(&snapshot))],
             &Settings::default(),
         );
         assert_eq!(entry["read_error"], Value::Null);
-        let entry = average_entry(provider, &[(&account, None)], &Settings::default());
+        let entry = average_entry(
+            provider,
+            "Claude",
+            &[(&account, None)],
+            &Settings::default(),
+        );
         assert_eq!(entry["error"], "provider request failed");
         assert_eq!(entry["read_error"], Value::Null);
         let failed = QuotaSnapshot {
@@ -577,6 +609,7 @@ mod tests {
         let second = summary("second", provider, "ready");
         let entry = average_entry(
             provider,
+            "Claude",
             &[(&account, Some(&snapshot)), (&second, Some(&failed))],
             &Settings::default(),
         );
@@ -728,6 +761,74 @@ mod tests {
         assert_eq!(entry["windows"][0]["remaining_percent"], 75.0);
         assert_eq!(entry["credits"][0]["reset_at"], "2027-01-01T00:00:00Z");
         assert_eq!(entry["credits"][0]["limit"], 20.0);
+    }
+
+    #[test]
+    fn each_group_carries_its_name_and_logo_and_its_owner_can_change_both() {
+        let route = |route: &str, base: &str| {
+            let mut account = summary(route, SubscriptionProvider::OpenaiCompatible, "ready");
+            account.route = Some(route.into());
+            account.base_url = Some(base.into());
+            account
+        };
+        let accounts = [
+            summary("claude", SubscriptionProvider::Claude, "ready"),
+            summary("codex", SubscriptionProvider::Codex, "ready"),
+            route("lab", "https://api.mistral.ai/v1"),
+            route("refuseless", "https://api.refuseless.com/v1"),
+        ];
+        let view = |settings: &Settings| {
+            overview(
+                accounts.to_vec(),
+                vec![],
+                settings,
+                "2026-12-28T12:00:00Z".into(),
+            )
+        };
+        let mut settings = average(SubscriptionProvider::Claude);
+        let value = view(&settings);
+        let groups = value["providers"].as_array().unwrap();
+        let names: Vec<_> = groups.iter().map(|g| g["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Claude", "Codex", "Mistral (lab)", "Refuseless"]);
+        let svg = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/svg+xml;base64,"))
+        };
+        assert!(groups[..3].iter().all(|group| svg(&group["logo"]["dark"])));
+        // One color shows on both backgrounds, white does not.
+        assert_eq!(groups[0]["logo"].get("light"), None);
+        assert!(svg(&groups[1]["logo"]["light"]));
+        // A client draws the first letter of a group without a logo.
+        assert_eq!(groups[3].get("logo"), Some(&Value::Null));
+
+        let logo = QuotaLogo {
+            dark: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=".into(),
+            light: None,
+        };
+        let own = |name: Option<&str>, logo: Option<&QuotaLogo>| QuotaIdentity {
+            name: name.map(Into::into),
+            logo: logo.cloned(),
+        };
+        settings.quota_identity = [
+            ("claude".into(), own(Some("Claude studio"), None)),
+            ("lab".into(), own(Some("Lab"), Some(&logo))),
+        ]
+        .into();
+        settings.validate().unwrap();
+        let changed = view(&settings);
+        let changed = changed["providers"].as_array().unwrap();
+        assert_eq!(changed[0]["provider"], "claude");
+        assert_eq!(changed[0]["name"], "Claude studio");
+        assert_eq!(
+            changed[0]["entries"][0]["label"],
+            "Claude studio · 1 compte"
+        );
+        assert_eq!(changed[0]["logo"], groups[0]["logo"]);
+        assert_eq!(changed[1], groups[1]);
+        assert_eq!(changed[2]["provider"], "lab");
+        assert_eq!(changed[2]["name"], "Lab");
+        assert_eq!(changed[2]["logo"], json!({"dark":logo.dark}));
     }
 
     #[test]
