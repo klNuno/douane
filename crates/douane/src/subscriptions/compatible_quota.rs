@@ -389,9 +389,9 @@ fn nexus_url(verify: &reqwest::Url, path: &[&str]) -> Option<reqwest::Url> {
     Some(url)
 }
 
-/// The two limits of a Fireworks Nexus plan. Fireworks tells no reset date
-/// for them. Their ids are not those of account-wide windows: a spent limit
-/// shows, Fireworks' own refusal pauses routing.
+/// The two limits of a Fireworks Nexus plan, each until the end of its period.
+/// Their ids are not those of account-wide windows: a spent limit shows,
+/// Fireworks' own refusal pauses routing.
 fn nexus(response: &Value) -> Result<Vec<QuotaWindow>, SubscriptionError> {
     if !response.is_object() {
         return Err(SubscriptionError::InvalidResponse);
@@ -408,7 +408,10 @@ fn nexus(response: &Value) -> Result<Vec<QuotaWindow>, SubscriptionError> {
                 id: id.into(),
                 label: label.into(),
                 remaining_percent: Some(100.0 - used),
-                reset_at: None,
+                reset_at: response[field]["endTime"]
+                    .as_str()
+                    .and_then(parse_timestamp)
+                    .map(timestamp),
                 used: Some(used),
                 limit: Some(100.0),
             })
@@ -522,25 +525,45 @@ mod tests {
                 .unwrap()
                 .windows
                 .into_iter()
-                .map(|window| (window.id, window.remaining_percent))
+                .map(|window| (window.id, window.remaining_percent, window.reset_at))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             read(json!({
                 "name": "accounts/a/users/u/nexusPlanUsage",
-                "monthly": {"usedPercent": 100.4}, "rollingWindow": {"usedPercent": 45.5},
+                "monthly": {
+                    "startTime": "2026-12-28T00:00:00Z", "endTime": "2027-01-28T00:00:00Z",
+                    "usedPercent": 100.4
+                },
+                "rollingWindow": {
+                    "startTime": "2026-12-29T21:54:47Z", "endTime": "2026-12-30T02:54:47Z",
+                    "usedPercent": 45.5
+                },
                 "overageStatus": "OVERAGE_STATUS_ACTIVE"
             })),
             [
-                ("nexus-five-hour".to_owned(), Some(54.5)),
-                ("nexus-monthly".to_owned(), Some(0.0)),
+                (
+                    "nexus-five-hour".to_owned(),
+                    Some(54.5),
+                    Some("2026-12-30T02:54:47Z".to_owned())
+                ),
+                (
+                    "nexus-monthly".to_owned(),
+                    Some(0.0),
+                    Some("2027-01-28T00:00:00Z".to_owned())
+                ),
             ]
         );
-        // No session limit is running, or no plan at all.
-        assert_eq!(
-            read(json!({"monthly": {"usedPercent": 10}, "rollingWindow": null})),
-            [("nexus-monthly".to_owned(), Some(90.0))]
-        );
+        // No session limit is running, or no plan at all. A limit without a
+        // readable end date still shows.
+        for end in [Value::Null, json!("soon")] {
+            assert_eq!(
+                read(json!({
+                    "monthly": {"usedPercent": 10, "endTime": end}, "rollingWindow": null
+                })),
+                [("nexus-monthly".to_owned(), Some(90.0), None)]
+            );
+        }
         assert!(read(json!({"monthly": null})).is_empty());
         assert!(nexus(&json!([])).is_err());
     }
