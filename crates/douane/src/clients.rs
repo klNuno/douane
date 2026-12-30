@@ -287,6 +287,9 @@ struct Usage {
     /// then client, taken off their unseen estimate until the next rise that
     /// finished calls explain.
     paid: BTreeMap<(String, &'static str), BTreeMap<String, f64>>,
+    /// Clients that became part of another, by id: a request authenticated
+    /// before that still carries the old id.
+    renamed: BTreeMap<String, String>,
     dirty: bool,
 }
 
@@ -324,6 +327,15 @@ impl Usage {
         for call in self.open.values_mut().filter(|c| c.client == from) {
             to.clone_into(&mut call.client);
         }
+        for target in self.renamed.values_mut().filter(|t| *t == from) {
+            to.clone_into(target);
+        }
+        self.renamed.insert(from.to_owned(), to.to_owned());
+    }
+
+    /// The client an id stands for now.
+    fn current(&self, id: &str) -> String {
+        self.renamed.get(id).map_or(id, String::as_str).to_owned()
     }
 
     /// Points each client has likely used on a window since its last rise,
@@ -851,6 +863,9 @@ impl Clients {
             if let Some(borrows) = patch.borrows {
                 client.borrows = borrows;
             }
+            if patch.keep_old_key && client.old_key_hash.is_some() {
+                return Err("an older key is still accepted: end it first".into());
+            }
             // A replacement that keeps nothing ends the older key too.
             if patch.end_old_key || key.is_some() {
                 client.old_key_hash = None;
@@ -960,16 +975,25 @@ impl Clients {
         let merge = move |list: &mut Vec<Client>| {
             let mut replaced = vec![];
             for client in restored {
-                list.retain(|c| {
-                    let same_key = client.accepts(&c.key_hash)
-                        || c.old_key_hash.as_deref().is_some_and(|h| client.accepts(h));
-                    if same_key && c.id != client.id {
-                        replaced.push((c.id.clone(), client.id.clone()));
+                list.retain_mut(|c| {
+                    if c.id == client.id {
+                        return false;
                     }
-                    c.id != client.id && !same_key
+                    if client.accepts(&c.key_hash) {
+                        replaced.push((c.id.clone(), client.id.clone()));
+                        return false;
+                    }
+                    // Only its old key is taken: it keeps its own.
+                    if c.old_key_hash.as_deref().is_some_and(|h| client.accepts(h)) {
+                        c.old_key_hash = None;
+                        c.old_key_hint = None;
+                    }
+                    true
                 });
                 list.push(client);
             }
+            // One replaced, then restored itself, keeps its usage.
+            replaced.retain(|(from, _)| !list.iter().any(|c| c.id == *from));
             if list.len() > MAX_CLIENTS {
                 return Err(format!("at most {MAX_CLIENTS} clients"));
             }
@@ -981,10 +1005,16 @@ impl Clients {
             return Ok(count);
         }
         let replaced = self.change(merge)?;
-        let mut usage = self.usage();
-        for (from, to) in replaced {
-            usage.rename_client(&from, &to);
+        let present: BTreeSet<String> = self.read().iter().map(|c| c.id.clone()).collect();
+        {
+            let mut usage = self.usage();
+            usage.renamed.retain(|from, _| !present.contains(from));
+            for (from, to) in replaced {
+                usage.rename_client(&from, &to);
+            }
         }
+        // The client list is on disk already: a restart must find both.
+        self.save_usage();
         Ok(count)
     }
 
@@ -996,13 +1026,14 @@ impl Clients {
     /// Its ticket ends it with [`Self::call_finished`].
     pub fn call_started_on(&self, account: &str, client: Option<&str>, model: &str) -> u64 {
         let mut usage = self.usage();
+        let client = usage.current(client.unwrap_or(""));
         usage.next_ticket += 1;
         let ticket = usage.next_ticket;
         usage.open.insert(
             ticket,
             OpenCall {
                 account: account.to_owned(),
-                client: client.unwrap_or("").to_owned(),
+                client: client.clone(),
                 model: model.to_owned(),
             },
         );
@@ -1010,7 +1041,7 @@ impl Clients {
             .running
             .entry(account.to_owned())
             .or_default()
-            .entry(client.unwrap_or("").to_owned())
+            .entry(client.clone())
             .or_default() += 1;
         for (family, kind) in FAMILY_KINDS {
             if model.contains(family) {
@@ -1018,7 +1049,7 @@ impl Clients {
                     .running_family
                     .entry((account.to_owned(), kind))
                     .or_default()
-                    .entry(client.unwrap_or("").to_owned())
+                    .entry(client.clone())
                     .or_default() += 1;
             }
         }
@@ -1040,12 +1071,12 @@ impl Clients {
     /// A call to `model` ends without its ticket: the oldest such call that
     /// runs ends, or one that never was counted as running.
     pub fn call_ended_on(&self, account: &str, client: Option<&str>, weight: f64, model: &str) {
+        let mut usage = self.usage();
         let call = OpenCall {
             account: account.to_owned(),
-            client: client.unwrap_or("").to_owned(),
+            client: usage.current(client.unwrap_or("")),
             model: model.to_owned(),
         };
-        let mut usage = self.usage();
         let ticket = usage
             .open
             .iter()
@@ -1255,6 +1286,7 @@ impl Clients {
     }
 
     pub fn save_usage(&self) {
+        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = {
             let mut usage = self.usage();
             if !usage.dirty {
@@ -1431,7 +1463,9 @@ impl Clients {
             return None;
         }
         let release = release.into();
-        let me = client.map(|c| c.id.as_str()).unwrap_or("");
+        let me = self
+            .usage()
+            .current(client.map(|c| c.id.as_str()).unwrap_or(""));
         let mut short = now;
         let mut longer = now;
         for reading in readings(snapshot) {
@@ -1440,7 +1474,7 @@ impl Clients {
             }
             let budget = self.budget(
                 &holders,
-                me,
+                &me,
                 &account.id,
                 &reading,
                 now,
@@ -2119,6 +2153,7 @@ mod tests {
         assert_eq!(clients.authenticate(&bearer(&first)), Err(Refusal::Unknown));
         assert!(clients.authenticate(&bearer(&second)).is_ok());
         let third = clients.update(&nuno.id, rotate(true)).unwrap().1.unwrap();
+        assert!(clients.update(&nuno.id, rotate(true)).is_err());
         clients.update(&nuno.id, rotate(false)).unwrap();
         for key in [&second, &third] {
             assert_eq!(clients.authenticate(&bearer(key)), Err(Refusal::Unknown));
@@ -2171,12 +2206,43 @@ mod tests {
         let expected = 61.0 / 92.0 * 100.0;
         assert!((left(&found, 31.0) - expected).abs() < 1e-6);
 
-        // A call that began under the old client ends under the new one.
+        // A restart right after the restore finds the usage moved.
+        let saved = Clients::open(dir.path()).unwrap().usage_report(NOW);
+        assert_eq!(saved[0].clients, [(nuno.id.clone(), 31.0)].into());
+
+        // Calls begun, or only authenticated, under the old client count for
+        // the new one and are not refused.
+        let read = snapshot("a", 31.0, reset);
+        let blocked = clients.share_blocks(Some(&twin), &account("a"), Some(&read), NOW, 0);
+        assert_eq!(blocked, None);
         clients.call_finished(ticket, 1.0);
+        let late = clients.call_started("a", Some(&twin.id));
+        clients.call_finished(late, 1.0);
         clients.observe(&snapshot("a", 33.0, reset), NOW);
         clients.save_usage();
         let saved = Clients::open(dir.path()).unwrap().usage_report(NOW);
         assert_eq!(saved[0].clients, [(nuno.id.clone(), 33.0)].into());
+    }
+
+    #[test]
+    fn restoring_a_client_by_its_old_key_never_removes_a_current_one() {
+        for order in [[0, 1], [1, 0]] {
+            let (_dir, clients) = clients();
+            let (mut nuno, key) = clients.create(named("nuno")).unwrap();
+            let (twin, old_key) = clients.create(named("twin")).unwrap();
+            nuno.old_key_hash = Some(twin.key_hash.clone());
+            let bundle = [nuno.clone(), twin.clone()];
+            let restored = order.map(|i| bundle[i].clone()).to_vec();
+            let none = BTreeMap::new();
+            clients.restore(restored, &none, false).unwrap();
+            assert_eq!(clients.authenticate(&bearer(&key)).unwrap().id, nuno.id);
+            assert!(clients.authenticate(&bearer(&old_key)).is_ok());
+            // The twin alone takes back its key, and nothing else.
+            clients.restore(vec![twin.clone()], &none, false).unwrap();
+            assert_eq!(clients.authenticate(&bearer(&key)).unwrap().id, nuno.id);
+            let found = clients.authenticate(&bearer(&old_key)).unwrap();
+            assert_eq!(found.id, twin.id);
+        }
     }
 
     #[test]
