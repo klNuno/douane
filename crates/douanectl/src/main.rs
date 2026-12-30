@@ -95,6 +95,12 @@ enum ClientCommand {
         /// Replace the key; the old one stops working at once.
         #[arg(long)]
         rotate_key: bool,
+        /// With --rotate-key: the old key works until --end-old-key.
+        #[arg(long, requires = "rotate_key")]
+        keep_old_key: bool,
+        /// Stop accepting the key an earlier --keep-old-key kept.
+        #[arg(long, conflicts_with = "keep_old_key")]
+        end_old_key: bool,
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
@@ -188,19 +194,27 @@ async fn client_command(
             name,
             rules,
             rotate_key,
+            keep_old_key,
+            end_old_key,
             key_file,
         } => {
             let mut body = json!({});
             if let Some(name) = name {
                 body["name"] = json!(name);
             }
-            if rotate_key {
-                body["rotate_key"] = json!(true);
+            for (field, on) in [
+                ("rotate_key", rotate_key),
+                ("keep_old_key", keep_old_key),
+                ("end_old_key", end_old_key),
+            ] {
+                if on {
+                    body[field] = json!(true);
+                }
             }
             rules.patch(&mut body)?;
             if body.as_object().is_some_and(|p| p.is_empty()) {
                 bail!(
-                    "give --name, --all, --pools, --accounts, --share, --account-share or --rotate-key"
+                    "give --name, --all, --pools, --accounts, --share, --account-share, --rotate-key or --end-old-key"
                 );
             }
             let value = send(

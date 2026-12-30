@@ -55,6 +55,12 @@ pub struct Client {
     pub key_hash: String,
     /// The key's prefix and last four characters, to tell keys apart.
     pub key_hint: String,
+    /// SHA-256 of the key before this one, still accepted while its callers
+    /// move to the new key: one client, so one share and one usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_key_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_key_hint: Option<String>,
     pub created_at: String,
     #[serde(default)]
     pub access: Access,
@@ -132,6 +138,10 @@ impl Access {
 }
 
 impl Client {
+    fn accepts(&self, hash: &str) -> bool {
+        self.key_hash == hash || self.old_key_hash.as_deref() == Some(hash)
+    }
+
     /// Its access allows the account, or it may borrow from it.
     pub fn may_use(&self, account: &AccountCredential) -> bool {
         self.access.allows(account) || self.borrows.contains_key(&account.id)
@@ -203,12 +213,13 @@ impl Client {
         borrows_changed || before != self.shares.len() + self.account_shares.len()
     }
 
-    /// The listing shown to the dashboard: everything but the key hash.
+    /// The listing shown to the dashboard: everything but the key hashes.
     pub fn public(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
             "name": self.name,
             "key_hint": self.key_hint,
+            "old_key_hint": self.old_key_hint,
             "created_at": self.created_at,
             "access": self.access,
             "shares": self.shares,
@@ -279,7 +290,42 @@ struct Usage {
     dirty: bool,
 }
 
+/// Adds what `from` holds to `to`.
+fn move_entry<T: std::ops::AddAssign + Default>(
+    map: &mut BTreeMap<String, T>,
+    from: &str,
+    to: &str,
+) -> bool {
+    let Some(value) = map.remove(from) else {
+        return false;
+    };
+    *map.entry(to.to_owned()).or_default() += value;
+    true
+}
+
 impl Usage {
+    /// Client `from` became part of `to`: so does all it used, calls still
+    /// running included.
+    fn rename_client(&mut self, from: &str, to: &str) {
+        for window in &mut self.windows {
+            self.dirty |= move_entry(&mut window.clients, from, to);
+            self.dirty |= move_entry(&mut window.charged, from, to);
+        }
+        for map in self.pending.values_mut().chain(self.paid.values_mut()) {
+            move_entry(map, from, to);
+        }
+        for map in self
+            .running
+            .values_mut()
+            .chain(self.running_family.values_mut())
+        {
+            move_entry(map, from, to);
+        }
+        for call in self.open.values_mut().filter(|c| c.client == from) {
+            to.clone_into(&mut call.client);
+        }
+    }
+
     /// Points each client has likely used on a window since its last rise,
     /// from the weight of its finished calls and the window's learned rate.
     /// A reading rises as usage crosses a whole percent, so what was spent
@@ -563,6 +609,12 @@ pub struct ClientPatch {
     /// Replace the key; the new one is returned once.
     #[serde(default)]
     pub rotate_key: bool,
+    /// With `rotate_key`: the key it replaces works until `end_old_key`.
+    #[serde(default)]
+    pub keep_old_key: bool,
+    /// The key kept by an earlier change stops working.
+    #[serde(default)]
+    pub end_old_key: bool,
 }
 
 /// When client shares stop holding callers back on an account.
@@ -698,7 +750,7 @@ impl Clients {
         let key = presented_key(headers).ok_or(Refusal::Missing)?;
         let hash = key_hash(key);
         list.iter()
-            .find(|c| c.key_hash == hash)
+            .find(|c| c.accepts(&hash))
             .cloned()
             .ok_or(Refusal::Unknown)
     }
@@ -749,6 +801,8 @@ impl Clients {
                 name,
                 key_hash: key_hash(&key),
                 key_hint: hint(&key),
+                old_key_hash: None,
+                old_key_hint: None,
                 created_at: crate::subscriptions::now(),
                 access: patch.access.unwrap_or_default(),
                 shares,
@@ -764,6 +818,9 @@ impl Clients {
     /// The changed client, and its new key when one was asked for.
     pub fn update(&self, id: &str, patch: ClientPatch) -> Result<(Client, Option<String>), String> {
         let name = patch.name.as_deref().map(check_name).transpose()?;
+        if patch.keep_old_key && (!patch.rotate_key || patch.end_old_key) {
+            return Err("keep_old_key goes with rotate_key, without end_old_key".into());
+        }
         if let Some(shares) = &patch.shares {
             check_shares(shares)?;
         }
@@ -794,7 +851,16 @@ impl Clients {
             if let Some(borrows) = patch.borrows {
                 client.borrows = borrows;
             }
+            // A replacement that keeps nothing ends the older key too.
+            if patch.end_old_key || key.is_some() {
+                client.old_key_hash = None;
+                client.old_key_hint = None;
+            }
             if let Some(key) = &key {
+                if patch.keep_old_key {
+                    client.old_key_hash = Some(client.key_hash.clone());
+                    client.old_key_hint = Some(client.key_hint.clone());
+                }
                 client.key_hash = key_hash(key);
                 client.key_hint = hint(key);
             }
@@ -850,8 +916,8 @@ impl Clients {
     }
 
     /// Replaces or adds clients from an export, keeping their key hashes.
-    /// Replaces or adds clients from an export, keeping their key hashes.
-    /// `accounts` maps account ids of the export to the ids they got here.
+    /// A client whose key a restored one holds is replaced by it, and its usage
+    /// follows. `accounts` maps account ids of the export to the ids they got here.
     /// With `dry_run`, only checks that the restore would be accepted.
     pub fn restore(
         &self,
@@ -866,6 +932,9 @@ impl Clients {
             check_borrows(&client.borrows)?;
             if client.id.is_empty() || client.key_hash.len() != 64 {
                 return Err("a restored client lacks its id or key hash".into());
+            }
+            if client.old_key_hash.as_ref().is_some_and(|h| h.len() != 64) {
+                return Err("a restored client's old key hash is not valid".into());
             }
             client.access.accounts = std::mem::take(&mut client.access.accounts)
                 .into_iter()
@@ -889,21 +958,34 @@ impl Clients {
         }
         let count = restored.len();
         let merge = move |list: &mut Vec<Client>| {
+            let mut replaced = vec![];
             for client in restored {
-                list.retain(|c| c.id != client.id && c.key_hash != client.key_hash);
+                list.retain(|c| {
+                    let same_key = client.accepts(&c.key_hash)
+                        || c.old_key_hash.as_deref().is_some_and(|h| client.accepts(h));
+                    if same_key && c.id != client.id {
+                        replaced.push((c.id.clone(), client.id.clone()));
+                    }
+                    c.id != client.id && !same_key
+                });
                 list.push(client);
             }
             if list.len() > MAX_CLIENTS {
                 return Err(format!("at most {MAX_CLIENTS} clients"));
             }
-            Ok(count)
+            Ok(replaced)
         };
         if dry_run {
             let mut list = self.list();
             merge(&mut list)?;
             return Ok(count);
         }
-        self.change(merge)
+        let replaced = self.change(merge)?;
+        let mut usage = self.usage();
+        for (from, to) in replaced {
+            usage.rename_client(&from, &to);
+        }
+        Ok(count)
     }
 
     pub fn call_started(&self, account: &str, client: Option<&str>) -> u64 {
@@ -2012,6 +2094,89 @@ mod tests {
             let all = list.iter().find(|c| c.id == owner.id).unwrap();
             assert_eq!(all.account_shares, [("a".to_owned(), 50.0)].into());
         }
+    }
+
+    #[test]
+    fn a_kept_old_key_stays_the_same_client_until_it_is_ended() {
+        let (dir, clients) = clients();
+        let (nuno, first) = clients.create(named("nuno")).unwrap();
+        let rotate = |keep_old_key| ClientPatch {
+            rotate_key: true,
+            keep_old_key,
+            ..Default::default()
+        };
+        let second = clients.update(&nuno.id, rotate(true)).unwrap().1.unwrap();
+        let reopened = Clients::open(dir.path()).unwrap();
+        for key in [&first, &second] {
+            assert_eq!(clients.authenticate(&bearer(key)).unwrap().id, nuno.id);
+            assert_eq!(reopened.authenticate(&bearer(key)).unwrap().id, nuno.id);
+        }
+        let end = ClientPatch {
+            end_old_key: true,
+            ..Default::default()
+        };
+        clients.update(&nuno.id, end).unwrap();
+        assert_eq!(clients.authenticate(&bearer(&first)), Err(Refusal::Unknown));
+        assert!(clients.authenticate(&bearer(&second)).is_ok());
+        let third = clients.update(&nuno.id, rotate(true)).unwrap().1.unwrap();
+        clients.update(&nuno.id, rotate(false)).unwrap();
+        for key in [&second, &third] {
+            assert_eq!(clients.authenticate(&bearer(key)), Err(Refusal::Unknown));
+        }
+        let alone = ClientPatch {
+            keep_old_key: true,
+            ..Default::default()
+        };
+        assert!(clients.update(&nuno.id, alone).is_err());
+    }
+
+    /// 2026-12-30: two keys of one person were two clients with 20 % and 72 %
+    /// of an account; one key showed 99 % left while the account had 69 %.
+    #[test]
+    fn a_client_that_takes_over_a_key_takes_its_usage() {
+        let (dir, clients) = clients();
+        let share = |name: &str, percent| ClientPatch {
+            name: Some(name.into()),
+            account_shares: Some([("a".to_owned(), percent)].into()),
+            ..Default::default()
+        };
+        let (nuno, _) = clients.create(share("nuno", 20.0)).unwrap();
+        let (twin, old_key) = clients.create(share("twin", 72.0)).unwrap();
+        clients.create(share("parents", 8.0)).unwrap();
+        let reset = NOW + 6 * 86_400;
+        let left = |client: &Client, used| {
+            clients
+                .client_view(client, snapshot("a", used, reset), "claude", NOW, 0)
+                .windows[0]
+                .remaining_percent
+                .unwrap()
+        };
+        clients.observe(&snapshot("a", 0.0, reset), NOW);
+        clients.call_ended("a", Some(&twin.id), 1.0);
+        clients.observe(&snapshot("a", 31.0, reset), NOW);
+        assert_eq!(left(&nuno, 31.0), 100.0);
+
+        let ticket = clients.call_started("a", Some(&twin.id));
+        let mut whole = nuno.clone();
+        whole.account_shares = [("a".to_owned(), 92.0)].into();
+        whole.old_key_hash = Some(twin.key_hash.clone());
+        whole.old_key_hint = Some(twin.key_hint.clone());
+        let none = BTreeMap::new();
+        clients.restore(vec![whole.clone()], &none, true).unwrap();
+        assert_eq!(clients.list().len(), 3);
+        clients.restore(vec![whole.clone()], &none, false).unwrap();
+        assert_eq!(clients.list().len(), 2);
+        let found = clients.authenticate(&bearer(&old_key)).unwrap();
+        assert_eq!(found.id, nuno.id);
+        let expected = 61.0 / 92.0 * 100.0;
+        assert!((left(&found, 31.0) - expected).abs() < 1e-6);
+
+        // A call that began under the old client ends under the new one.
+        clients.call_finished(ticket, 1.0);
+        clients.observe(&snapshot("a", 33.0, reset), NOW);
+        clients.save_usage();
+        let saved = Clients::open(dir.path()).unwrap().usage_report(NOW);
+        assert_eq!(saved[0].clients, [(nuno.id.clone(), 33.0)].into());
     }
 
     #[test]
