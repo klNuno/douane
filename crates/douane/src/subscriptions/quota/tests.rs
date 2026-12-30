@@ -1127,7 +1127,8 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                         return StatusCode::NOT_FOUND.into_response();
                     }
                     Json(json!({
-                        "monthly": {"usedPercent": 100}, "rollingWindow": {"usedPercent": 45},
+                        "monthly": {"usedPercent": 100, "endTime": "2027-01-28T00:00:00Z"},
+                        "rollingWindow": {"usedPercent": 45, "endTime": "2026-12-30T02:54:47Z"},
                         "overageStatus": "OVERAGE_STATUS_ACTIVE"
                     }))
                     .into_response()
@@ -1269,13 +1270,30 @@ async fn compatible_quota_reads_only_documented_billing_endpoints() {
                 let windows: Vec<_> = first
                     .windows
                     .iter()
-                    .map(|w| (w.id.as_str(), w.label.as_str(), w.remaining_percent))
+                    .map(|w| {
+                        (
+                            w.id.as_str(),
+                            w.label.as_str(),
+                            w.remaining_percent,
+                            w.reset_at.as_deref(),
+                        )
+                    })
                     .collect();
                 assert_eq!(
                     windows,
                     [
-                        ("nexus-five-hour", "5 hours", Some(55.0)),
-                        ("nexus-monthly", "Monthly", Some(0.0)),
+                        (
+                            "nexus-five-hour",
+                            "5 hours",
+                            Some(55.0),
+                            Some("2026-12-30T02:54:47Z")
+                        ),
+                        (
+                            "nexus-monthly",
+                            "Monthly",
+                            Some(0.0),
+                            Some("2027-01-28T00:00:00Z")
+                        ),
                     ]
                 );
 
