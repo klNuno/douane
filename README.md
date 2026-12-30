@@ -380,7 +380,7 @@ douanectl endpoint add <route> <base-url> --key-file <file|->
 douanectl endpoint set <route|account-id> [--base-url ...] [--dialect ...] [--image-limit <n|default>] [--metadata key=value,...] [--models ...] [--key-file ...]
 douanectl client list
 douanectl client add <name> [--pools ...] [--accounts ...] [--share pool=percent,...] [--key-file <file>]
-douanectl client set <client-id> [--name ...] [--all|--pools ...] [--share ...] [--rotate-key]
+douanectl client set <client-id> [--name ...] [--all|--pools ...] [--share ...] [--rotate-key [--keep-old-key]] [--end-old-key]
 douanectl client remove <client-id>
 douanectl export --output <file>
 douanectl restore <file> [--settings]
