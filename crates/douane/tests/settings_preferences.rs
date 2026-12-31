@@ -118,3 +118,24 @@ async fn api_credit_readings_persist_until_replaced() {
     assert_eq!(patch(&app, json!({"api_credits":{}})).await.0, 200);
     assert!(Config::load(&path).unwrap().settings.api_credits.is_empty());
 }
+
+#[tokio::test]
+async fn five_hour_counting_persists_per_provider_and_rejects_unknown_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("douane.toml");
+    let mut config = Config::default();
+    config.server.auth_dir = directory.path().join("auth");
+    config.server.database = directory.path().join("calls.sqlite");
+    let app = douane::router(AppState::new(config, Some(path.clone())).unwrap());
+    let on = json!({"count_five_hour":["claude"]});
+    assert_eq!(patch(&app, on).await.0, 200);
+    let (_, settings) = patch(&app, json!({"quota_refresh_seconds":600})).await;
+    assert_eq!(settings["count_five_hour"], json!(["claude"]));
+    let saved = Config::load(&path).unwrap().settings;
+    assert!(saved.count_five_hour.contains("claude"));
+    let unknown = json!({"count_five_hour":["No Where"]});
+    assert_eq!(patch(&app, unknown).await.0, 400);
+    assert_eq!(patch(&app, json!({"count_five_hour":[]})).await.0, 200);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("count_five_hour"), "{saved}");
+}

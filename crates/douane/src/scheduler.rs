@@ -23,6 +23,8 @@ pub struct Candidate {
     /// The least left in any window, the five-hour one included.
     pub lowest_percent: Option<f64>,
     pub weekly_reset: Option<i64>,
+    /// The running five-hour window's reset, on the providers that count it.
+    pub five_hour_reset: Option<i64>,
     /// Subscription windows are empty but the provider bills usage credits.
     pub credits_only: bool,
     /// Place in the pool's chosen order (`Strategy::Manual`); unlisted accounts follow.
@@ -49,8 +51,18 @@ fn reset_rank(account: &Candidate, now: i64) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
+/// The reset `reset-first` and `smart` look at: the weekly one, or the running
+/// five-hour window's where that is counted and comes first.
+fn next_reset(account: &Candidate, now: i64) -> Option<i64> {
+    [account.weekly_reset, account.five_hour_reset]
+        .into_iter()
+        .flatten()
+        .filter(|t| *t > now)
+        .min()
+}
+
 impl Scheduler {
-    /// Reset-first spends the nearest weekly reset before any other account: a
+    /// Reset-first spends the nearest reset before any other account: a
     /// conversation pinned elsewhere, by an earlier strategy or a failover,
     /// returns to it as soon as it is eligible, and only an equal reset keeps
     /// the pin. The chosen order does the same for its first account. Every
@@ -80,7 +92,7 @@ impl Scheduler {
                     strategy == Strategy::ResetFirst
                         && !top.credits_only
                         && !pinned.credits_only
-                        && reset_rank(top, now) == reset_rank(pinned, now)
+                        && next_reset(top, now) == next_reset(pinned, now)
                 }
                 _ => false,
             }
@@ -90,7 +102,8 @@ impl Scheduler {
     /// cache: elsewhere its whole context is written again. Only a leading
     /// account that resets within `closing` seconds is worth that, for what it
     /// would otherwise lose, and only under the strategies that take running
-    /// conversations back.
+    /// conversations back. Five hours never are: the caller leaves
+    /// `five_hour_reset` out.
     pub fn cache_holds(
         strategy: Strategy,
         candidates: &[Candidate],
@@ -155,7 +168,9 @@ impl Scheduler {
                         .insert(provider.to_owned(), cursor.wrapping_add(1));
                 }
             }
-            Strategy::ResetFirst => available.sort_by_key(|a| reset_rank(a, now)),
+            Strategy::ResetFirst => {
+                available.sort_by_key(|a| next_reset(a, now).unwrap_or(i64::MAX))
+            }
             Strategy::Manual => available.sort_by_key(|a| a.rank.unwrap_or(usize::MAX)),
             Strategy::Smart => {
                 // The nearest reset owns 90% of new assignments during its last
@@ -164,8 +179,8 @@ impl Scheduler {
                 let draining = available
                     .iter()
                     .filter_map(|a| {
-                        a.weekly_reset
-                            .filter(|t| *t > now && t.saturating_sub(now) < 48 * 3600)
+                        next_reset(a, now)
+                            .filter(|t| t.saturating_sub(now) < 48 * 3600)
                             .map(|reset| (reset, a.id.as_str()))
                     })
                     .min()
@@ -173,9 +188,7 @@ impl Scheduler {
                 let raw: Vec<f64> = available
                     .iter()
                     .map(|a| {
-                        let hours = a
-                            .weekly_reset
-                            .filter(|t| *t > now)
+                        let hours = next_reset(a, now)
                             .map(|t| ((t - now) as f64 / 3600.0).max(1.0))
                             .unwrap_or(168.0);
                         a.remaining_percent.unwrap_or(50.0).clamp(1.0, 100.0) / hours
@@ -236,6 +249,7 @@ mod tests {
             remaining_percent: remaining,
             lowest_percent: remaining,
             weekly_reset: reset,
+            five_hour_reset: None,
             credits_only: false,
             rank: None,
             preferred: false,
@@ -381,6 +395,49 @@ mod tests {
             "credits",
             0
         ));
+    }
+    #[test]
+    fn a_counted_five_hour_reset_leads_the_strategies_that_follow_resets() {
+        let five = |id: &str, five_hour_reset, weekly| Candidate {
+            five_hour_reset,
+            ..account(id, Some(50.0), Some(weekly))
+        };
+        let hour = 3600;
+        let a = vec![
+            five("week-soon", Some(4 * hour), 60 * hour),
+            five("hours-soon", Some(hour), 150 * hour),
+            five("not-started", None, 70 * hour),
+            five("week-ends", Some(3 * hour), 2 * hour),
+            five("already-reset", Some(-hour), 160 * hour),
+        ];
+        assert_eq!(
+            Scheduler::default().order("claude", Strategy::ResetFirst, &a, 0),
+            [
+                "hours-soon",
+                "week-ends",
+                "week-soon",
+                "not-started",
+                "already-reset"
+            ]
+        );
+        assert!(!Scheduler::pin_holds(
+            Strategy::ResetFirst,
+            &a,
+            "week-soon",
+            0
+        ));
+        let mut s = Scheduler::default();
+        let led = (0..100)
+            .filter(|_| s.order("claude", Strategy::Smart, &a, 0)[0] == "hours-soon")
+            .count();
+        assert_eq!(led, 90);
+        for strategy in [Strategy::FillFirst, Strategy::RoundRobin] {
+            assert_eq!(
+                Scheduler::default().order("claude", strategy, &a, 0)[0],
+                "already-reset",
+                "{strategy:?}"
+            );
+        }
     }
     #[test]
     fn smart_consumes_every_account_and_favors_the_next_reset() {

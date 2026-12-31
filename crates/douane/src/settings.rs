@@ -64,6 +64,11 @@ pub struct Settings {
     pub api_credits: BTreeMap<String, ApiCredit>,
     pub strategy: crate::scheduler::Strategy,
     pub provider_strategies: BTreeMap<String, crate::scheduler::Strategy>,
+    /// Providers and custom endpoint routes where `reset-first` and `smart`
+    /// also look at the five-hour reset, so the five-hour quota about to be
+    /// lost is spent first. Elsewhere only the weekly reset counts.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub count_five_hour: BTreeSet<String>,
     pub quota_refresh_seconds: u64,
     pub request_timeout_seconds: u64,
     pub default_provider: Option<String>,
@@ -184,6 +189,7 @@ impl Default for Settings {
         Self {
             strategy: crate::scheduler::Strategy::Smart,
             provider_strategies: BTreeMap::new(),
+            count_five_hour: BTreeSet::new(),
             account_order: BTreeMap::new(),
             keep_fable: false,
             quota_refresh_seconds: 300,
@@ -308,6 +314,9 @@ impl Settings {
             crate::subscriptions::SubscriptionProvider::parse(p).map(|p| p.as_str()) != Some(p)
                 && !crate::subscriptions::valid_route(p)
         };
+        if self.count_five_hour.iter().any(unknown_pool) {
+            bail!("unknown five-hour provider or route");
+        }
         if self.quota_windows.keys().any(unknown_pool) {
             bail!("unknown quota windows provider or route");
         }
@@ -381,6 +390,16 @@ impl Settings {
             before_reset: self.free_before_reset_seconds(),
             last_seventh: self.share_release == ShareRelease::LastSeventh,
         }
+    }
+
+    /// Whether the five-hour reset decides the order of a provider's accounts,
+    /// chosen for the provider or for the endpoint's route.
+    pub fn counts_five_hour(
+        &self,
+        pool: &str,
+        provider: crate::subscriptions::SubscriptionProvider,
+    ) -> bool {
+        self.count_five_hour.contains(pool) || self.count_five_hour.contains(provider.as_str())
     }
 
     /// The choice for a provider's id or a custom endpoint's route.

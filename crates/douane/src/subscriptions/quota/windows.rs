@@ -49,6 +49,17 @@ impl QuotaSnapshot {
             .min_by_key(|reset| parse_timestamp(reset))
     }
 
+    /// When the running five-hour window resets. One nobody has started has no
+    /// reset, or one that each read moves five hours ahead: `None` for both.
+    pub fn five_hour_reset(&self) -> Option<time::OffsetDateTime> {
+        let window = self.windows.iter().find(|w| w.id == "five-hour")?;
+        let reset = parse_timestamp(window.reset_at.as_deref()?)?;
+        let unused = window.remaining_percent.is_some_and(|left| left >= 100.0)
+            && parse_timestamp(&self.updated_at)
+                .is_some_and(|read| reset - read >= time::Duration::minutes(5 * 60 - 1));
+        (!unused).then_some(reset)
+    }
+
     /// The longest account-wide window, when it lasts a week or more, resets
     /// within `seconds` after `now`: what is left of it is lost unless spent.
     /// Windows count as the default reserve counts them, `window-<n>s` included.

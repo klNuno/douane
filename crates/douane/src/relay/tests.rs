@@ -370,14 +370,27 @@ mod warm {
     }
 
     async fn week(state: &AppState, account: &str, hours: i64, left: f64) {
-        let reset = OffsetDateTime::now_utc() + time::Duration::hours(hours);
-        let reset = reset
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap();
+        windows(state, account, hours, left, None).await;
+    }
+
+    /// `five`: minutes before its five-hour window resets, half used.
+    async fn windows(state: &AppState, account: &str, hours: i64, left: f64, five: Option<i64>) {
+        let at = |minutes| {
+            crate::subscriptions::timestamp(
+                OffsetDateTime::now_utc() + time::Duration::minutes(minutes),
+            )
+        };
+        let mut windows = vec![
+            json!({"id":"seven-day","label":"Week","remaining_percent":left,
+            "reset_at":at(hours * 60),"used":null,"limit":null}),
+        ];
+        windows.extend(five.map(|minutes| {
+            json!({"id":"five-hour","label":"5 hours","remaining_percent":50.0,
+                "reset_at":at(minutes),"used":null,"limit":null})
+        }));
         let quota: QuotaSnapshot = serde_json::from_value(json!({
             "account_id":account,"provider":"claude","updated_at":crate::subscriptions::now(),
-            "windows":[{"id":"seven-day","label":"Week","remaining_percent":left,"reset_at":reset,
-                "used":null,"limit":null}],
+            "windows":windows,
         }))
         .unwrap();
         state.quotas.insert_for_test(quota).await;
@@ -462,6 +475,28 @@ mod warm {
         week(&gateway.state, later, 96, 50.0).await;
         gateway.send("one", &turn("hello", 11, "1h")).await;
         assert_eq!(gateway.last(), "later");
+    }
+
+    #[tokio::test]
+    async fn a_five_hour_reset_takes_new_conversations_but_no_cached_one() {
+        let gateway = gateway([48, 96]).await;
+        let (soon, later) = (&gateway.accounts[0], &gateway.accounts[1]);
+        let settings = &gateway.state.config;
+        settings.write().await.settings.count_five_hour = ["claude".to_owned()].into();
+        windows(&gateway.state, later, 96, 50.0, Some(60)).await;
+        gateway.send("one", &turn("hello", 1, "1h")).await;
+        assert_eq!(gateway.last(), "later", "its five hours end first");
+
+        windows(&gateway.state, soon, 48, 50.0, Some(30)).await;
+        gateway.send("one", &turn("hello", 3, "1h")).await;
+        assert_eq!(gateway.last(), "later", "its context is cached there");
+        gateway.send("two", &turn("other", 1, "1h")).await;
+        assert_eq!(gateway.last(), "soon");
+
+        // A week about to be lost still moves it, whoever leads by five hours.
+        windows(&gateway.state, soon, 5, 50.0, Some(120)).await;
+        gateway.send("one", &turn("hello", 5, "1h")).await;
+        assert_eq!(gateway.last(), "soon");
     }
 
     #[tokio::test]
