@@ -456,6 +456,13 @@ pub(crate) fn upstream_headers(account: &AccountCredential, incoming: &HeaderMap
                     .or_insert(header::HeaderValue::from_static("cli"));
             }
         }
+        // Anthropic's own API refuses every request without a version.
+        SubscriptionProvider::OpenaiCompatible
+            if account.dialect.as_deref() == Some("messages") =>
+        {
+            out.entry("anthropic-version")
+                .or_insert(header::HeaderValue::from_static("2023-06-01"));
+        }
         SubscriptionProvider::Codex => {
             if let Some(id) = &account.account_id {
                 if let Ok(value) = id.parse() {
