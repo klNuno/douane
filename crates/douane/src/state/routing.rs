@@ -245,7 +245,7 @@ impl AppState {
             .or_else(|| settings.provider_strategies.get(provider.as_str()))
             .copied()
             .unwrap_or(settings.strategy);
-        let candidates: Vec<_> = eligible
+        let mut candidates: Vec<_> = eligible
             .iter()
             .map(|(_, candidate)| candidate.clone())
             .collect();
@@ -255,20 +255,29 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(pool, key)
         });
-        let serves = |id: &str| {
+        let serves = |candidates: &[Candidate], id: &str| {
             candidates.iter().any(|c| {
                 c.id == id && (!c.credits_only || candidates.iter().all(|c| c.credits_only))
             })
         };
         let closing = settings.free_before_reset_seconds();
+        // A live cache is worth more than five hours of quota: only the weekly
+        // reset may move its conversation, as where five hours do not count.
+        if cache_holder.is_some_and(|id| serves(&candidates, id)) {
+            for candidate in &mut candidates {
+                candidate.five_hour_reset = None;
+            }
+        }
         let pinned = cache_holder
             .filter(|id| {
-                serves(id) && Scheduler::cache_holds(strategy, &candidates, id, now, closing)
+                serves(&candidates, id)
+                    && Scheduler::cache_holds(strategy, &candidates, id, now, closing)
             })
             .map(str::to_owned)
             .or_else(|| {
-                pinned
-                    .filter(|id| serves(id) && Scheduler::pin_holds(strategy, &candidates, id, now))
+                pinned.filter(|id| {
+                    serves(&candidates, id) && Scheduler::pin_holds(strategy, &candidates, id, now)
+                })
             });
         let mut sorted = self
             .scheduler
@@ -768,6 +777,13 @@ impl Eligibility<'_> {
             weekly_reset: quota
                 .and_then(|q| q.weekly_reset())
                 .and_then(crate::subscriptions::parse_timestamp)
+                .map(|t| t.unix_timestamp()),
+            five_hour_reset: quota
+                .filter(|_| {
+                    self.settings
+                        .counts_five_hour(account.pool(), account.provider)
+                })
+                .and_then(|q| q.five_hour_reset())
                 .map(|t| t.unix_timestamp()),
             credits_only: quota.is_some_and(|q| q.credits_only(self.now)),
             rank: configured_order.and_then(|ids| ids.iter().position(|id| id == &account.id)),

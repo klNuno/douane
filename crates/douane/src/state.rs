@@ -831,6 +831,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provider_can_spend_the_five_hour_quota_that_resets_first() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("auth");
+        config.server.database = directory.path().join("requests.sqlite");
+        config.settings.strategy = Strategy::ResetFirst;
+        let state = AppState::new(config, None).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let at = |minutes| crate::subscriptions::timestamp(now + time::Duration::minutes(minutes));
+        // The week that ends first belongs to the five hours that end last;
+        // "idle" has not started its window: the provider gives now + 5 h.
+        let mut ids = vec![];
+        for (name, left, five, week) in [
+            ("week", 50.0, 240, 2),
+            ("hours", 50.0, 30, 5),
+            ("idle", 100.0, 300, 4),
+        ] {
+            let account = state
+                .accounts
+                .import(
+                    json!({"type":"codex","access_token":"fixture","account_id":name,"name":name}),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut quota = weekly(&account.id, &at(week * 24 * 60));
+            quota.updated_at = at(0);
+            quota.windows.push(QuotaWindow {
+                id: "five-hour".into(),
+                label: "Codex 5 hours".into(),
+                remaining_percent: Some(left),
+                reset_at: Some(at(five)),
+                used: None,
+                limit: None,
+            });
+            state.quotas.insert_for_test(quota).await;
+            ids.push(account.id);
+        }
+        let order = |counted: &[&str]| {
+            let state = state.clone();
+            let counted = counted.iter().map(|p| p.to_string()).collect();
+            async move {
+                state.config.write().await.settings.count_five_hour = counted;
+                let (_, accounts) = state
+                    .candidates("gpt-5.5", Some("codex"), None)
+                    .await
+                    .unwrap();
+                accounts.into_iter().map(|a| a.id).collect::<Vec<_>>()
+            }
+        };
+        let [week, hours, idle] = <[String; 3]>::try_from(ids).unwrap();
+        let by_week = [week.clone(), idle.clone(), hours.clone()];
+        assert_eq!(order(&[]).await, by_week);
+        assert_eq!(
+            order(&["claude"]).await,
+            by_week,
+            "another provider's choice"
+        );
+        assert_eq!(order(&["codex"]).await, [hours, week, idle]);
+    }
+
+    #[tokio::test]
     async fn pinned_backups_follow_the_strategy_without_spending_a_rotation() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = Config::default();

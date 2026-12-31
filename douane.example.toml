@@ -25,6 +25,9 @@ share_release = "last-seventh"
 # Claude models other than Fable go first to the accounts whose Fable week is
 # used up, so the accounts that still have Fable keep their week for it.
 keep_fable = false
+# Providers where "reset-first" and "smart" also look at the five-hour reset, so
+# the five-hour quota about to be lost is spent first.
+# count_five_hour = ["claude", "codex"]
 
 [settings.provider_strategies]
 # claude = "reset-first"

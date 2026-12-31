@@ -287,10 +287,12 @@ Pick a strategy in **Settings**, globally or per provider. It applies to new con
 | Strategy | Behaviour |
 | --- | --- |
 | `smart` (default) | Sends 90 % of new conversations to the account whose weekly reset comes within 48 hours, until it is exhausted; otherwise weighs remaining quota against time left, with 20 % plain rotation |
-| `reset-first` | Uses the account with the nearest weekly reset, and moves running conversations back to it once their prompt cache has expired |
+| `reset-first` | Uses the account with the nearest weekly reset (or five-hour one, see Count 5 h), and moves running conversations back to it once their prompt cache has expired |
 | `fill-first` | Uses the first eligible account until it becomes unavailable |
 | `manual` | Uses the accounts in the order set in **Settings > Consumption order** (`account_order`, account ids per provider; accounts left out follow), and moves running conversations back to the first one once their prompt cache has expired |
 | `round-robin` | Rotates through eligible accounts |
+
+**Count 5 h** (`count_five_hour`, a list of providers or custom endpoint routes, empty by default) makes `reset-first` and `smart` look at the nearest reset of the two windows, five-hour or weekly, instead of the weekly one alone: the five-hour quota about to be lost is spent first, then the next account's. An account whose five-hour window has not started counts by its week. That lead changes several times a day, so it never takes a conversation away from a live Claude prompt cache. douane does not track the cache of other providers: under `reset-first`, their running conversations follow the lead. **Settings > Per provider** shows the switch for providers that report a five-hour window, under these two strategies.
 
 **Keep Fable** (`keep_fable`, off by default) works with every strategy: Claude models other than Fable go first to the accounts whose Fable week is used up, for the whole account or for the calling client's share, so the accounts that still have Fable keep their week for it. A running conversation moves to such an account once its prompt cache has expired.
 
