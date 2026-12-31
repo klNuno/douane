@@ -48,17 +48,25 @@ pub(super) struct BillingReading {
     pub(super) failure: Option<Failures>,
 }
 
+/// A disabled account serves nothing, so its quotas matter little. One read a
+/// day still renews its session, which would lapse if it were never used.
+const DISABLED_INTERVAL: time::Duration = time::Duration::days(1);
+
 fn quota_read_due(
+    enabled: bool,
     snapshot: Option<&QuotaSnapshot>,
     failure: Option<Failures>,
     interval: time::Duration,
     now: time::OffsetDateTime,
 ) -> bool {
+    let updated_at = || snapshot.and_then(|snapshot| parse_timestamp(&snapshot.updated_at));
     match failure {
+        _ if !enabled => failure
+            .map(|failure| failure.began)
+            .or_else(updated_at)
+            .is_none_or(|at| now - at >= interval.max(DISABLED_INTERVAL)),
         Some(failure) => failure.retry_at <= now,
-        None => snapshot
-            .and_then(|snapshot| parse_timestamp(&snapshot.updated_at))
-            .is_none_or(|at| now - at >= interval),
+        None => updated_at().is_none_or(|at| now - at >= interval),
     }
 }
 
@@ -152,7 +160,8 @@ impl QuotaService {
     }
 
     /// Accounts the poller should read now: a failing one once its retry
-    /// delay has passed, a healthy one once its snapshot is `interval` old.
+    /// delay has passed, a healthy one once its snapshot is `interval` old, a
+    /// disabled one once a day.
     /// Retry state of deleted accounts goes.
     pub async fn due(&self, interval: time::Duration, now: time::OffsetDateTime) -> Vec<String> {
         let accounts = self.store.list().await;
@@ -178,6 +187,7 @@ impl QuotaService {
                         .get(&account.id)
                         .filter(|reading| reading.revision == account.endpoint_revision);
                     quota_read_due(
+                        account.enabled,
                         reading.map(|reading| &reading.snapshot),
                         reading.and_then(|reading| reading.failure),
                         interval,
@@ -185,6 +195,7 @@ impl QuotaService {
                     )
                 } else {
                     quota_read_due(
+                        account.enabled,
                         cache.get(&account.id),
                         failures.get(&account.id).copied(),
                         interval,

@@ -84,9 +84,12 @@ pub(crate) enum Probe {
     Levels(Vec<String>),
     /// The upstream answered without a list: the model gets no levels.
     Silent,
-    /// No usable answer (network, timeout, 5xx, 429, or a refusal of the key
-    /// rather than of the request): ask again next refresh.
+    /// No usable answer (network, timeout, 5xx, 429, or a refusal of this
+    /// model): ask again next refresh.
     Retry,
+    /// The key is refused or its budget is spent (401, 402), whatever the
+    /// model: the account's other models would get the same answer.
+    Refused,
 }
 
 /// Asks the endpoint which efforts `model` takes. The body has no messages,
@@ -145,7 +148,11 @@ pub(crate) async fn probe(
         // about it.
         if !(status.is_success() || matches!(status.as_u16(), 400 | 422)) {
             tracing::warn!(model, %status, "reasoning level probe refused");
-            return Probe::Retry;
+            return if matches!(status.as_u16(), 401 | 402) {
+                Probe::Refused
+            } else {
+                Probe::Retry
+            };
         }
     }
     Probe::Silent
@@ -490,8 +497,12 @@ content-length: 1000
             task.abort();
             answer
         }
-        // Mistral's spent budget, a refused key, an unknown model.
-        for status in [401, 402, 403, 404, 408] {
+        // A refused key, then Mistral's spent budget.
+        for status in [401, 402] {
+            assert_eq!(answering(status).await, Probe::Refused, "{status}");
+        }
+        // A model the key may not use, an unknown one, a timeout.
+        for status in [403, 404, 408] {
             assert_eq!(answering(status).await, Probe::Retry, "{status}");
         }
         for status in [200, 400, 422] {
@@ -534,7 +545,7 @@ content-length: 1000
         );
         assert_eq!(
             probe(&client, &url, headers(), &Default::default(), "m").await,
-            Probe::Retry
+            Probe::Refused
         );
         task.abort();
     }

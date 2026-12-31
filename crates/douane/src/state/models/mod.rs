@@ -4,6 +4,7 @@ use crate::subscriptions::{AccountCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 mod antigravity;
 mod codex;
@@ -96,6 +97,17 @@ pub struct ModelListing {
     pub refreshed_at: String,
     /// The live listing failed, so the pool shows the previous catalog.
     pub stale: bool,
+    /// Consecutive failed listings, and when the next one may go out.
+    #[serde(skip)]
+    failures: u32,
+    #[serde(skip)]
+    retry_at: Option<Instant>,
+}
+
+/// Wait after the `failures`-th failed listing in a row: one minute,
+/// doubling, capped at the hour every catalog is read again anyway.
+fn listing_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((60 << failures.saturating_sub(1).min(6)).min(3600))
 }
 
 /// Whether `model` belongs to `pool`, whose name prefixes its id.
@@ -236,7 +248,48 @@ impl AppState {
             .collect()
     }
 
-    /// Rereads one pool or every pool, retaining unrelated rows.
+    /// Stale pools whose retry delay has passed at `now`.
+    pub fn stale_pools_due(&self, now: Instant) -> Vec<String> {
+        self.model_listings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, listing)| {
+                listing.stale && listing.retry_at.is_none_or(|retry_at| retry_at <= now)
+            })
+            .map(|(pool, _)| pool.clone())
+            .collect()
+    }
+
+    /// Forgets how often the listing of a pool failed, after a change that may
+    /// have repaired it: its next failure is retried after a minute.
+    pub(crate) fn forget_listing_failures(&self, only: Option<&str>) {
+        let mut listings = self
+            .model_listings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (pool, listing) in listings.iter_mut() {
+            if only.is_none_or(|only| only == pool) {
+                listing.failures = 0;
+                listing.retry_at = None;
+            }
+        }
+    }
+
+    /// Whether the provider of `account` is asked for its models. A disabled
+    /// account serves nothing: it is asked once per start and per endpoint,
+    /// so its models are known, then not again until it is enabled.
+    fn asks_models(&self, account: &AccountCredential) -> bool {
+        let asked = self
+            .models_asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account.id.clone(), account.endpoint_revision);
+        account.enabled || asked != Some(account.endpoint_revision)
+    }
+
+    /// Rereads one pool or every pool, retaining unrelated rows. A pool where
+    /// no account is asked keeps the rows it had.
     pub async fn refresh_models_in(&self, only: Option<&str>) {
         let _refresh = self.model_refresh.lock().await;
         let previous = self.models.read().await.clone();
@@ -251,18 +304,32 @@ impl AppState {
         }
         let mut listings = BTreeMap::new();
         let mut stale = BTreeMap::new();
+        let mut accounts = Vec::new();
         for summary in self.accounts.list().await {
-            let Some(account) = self.accounts.get(&summary.id).await else {
-                continue;
-            };
+            if let Some(account) = self.accounts.get(&summary.id).await
+                && only.is_none_or(|only| only == account.pool())
+            {
+                accounts.push(account);
+            }
+        }
+        let enabled: BTreeSet<&str> = accounts
+            .iter()
+            .filter(|account| account.enabled)
+            .map(|account| account.pool())
+            .collect();
+        for account in &accounts {
             let pool = account.pool();
-            if only.is_some_and(|only| only != pool) {
+            let asked = !lists_live(account) || self.asks_models(account);
+            let read = stale.entry(pool.to_owned()).or_insert(None);
+            if !asked && enabled.contains(pool) {
                 continue;
             }
             let (available, failed) = self
-                .account_models(&account, &previous, &mut listings)
+                .account_models(account, asked, &previous, &mut listings)
                 .await;
-            *stale.entry(pool.to_owned()).or_default() |= failed;
+            if asked {
+                *read = Some(failed || *read == Some(true));
+            }
             for mut model in available {
                 model.upstream_id = model.id;
                 model.id = format!("{pool}/{}", model.upstream_id);
@@ -274,16 +341,19 @@ impl AppState {
         self.record_refresh(only, stale);
     }
 
-    async fn discover_models(&self, account: &AccountCredential) -> Discovery {
+    async fn discover_models(&self, account: &AccountCredential, asked: bool) -> Discovery {
         use SubscriptionProvider::*;
+        if !lists_live(account) {
+            return Discovery::Bundled;
+        }
+        if !asked {
+            return Discovery::NotAsked;
+        }
         let native = match account.provider {
             Codex => self.codex_models(account).await,
             Copilot => self.copilot_models(account).await,
-            Antigravity if account.models.is_empty() => self.antigravity_models(account).await,
-            Meta | OpencodeGo | OpenaiCompatible | Qwen => {
-                return self.compatible_models(account).await;
-            }
-            _ => return Discovery::Bundled,
+            Antigravity => self.antigravity_models(account).await,
+            _ => return self.compatible_models(account).await,
         };
         native.map_or(Discovery::NativeUnavailable, Discovery::Live)
     }
@@ -291,11 +361,12 @@ impl AppState {
     async fn account_models(
         &self,
         account: &AccountCredential,
+        asked: bool,
         previous: &[Model],
         listings: &mut BTreeMap<String, AccountListing>,
     ) -> (Vec<Model>, bool) {
         use SubscriptionProvider::*;
-        let (mut available, failed) = match self.discover_models(account).await {
+        let (mut available, failed) = match self.discover_models(account, asked).await {
             Discovery::Live(mut live) => {
                 if matches!(account.provider, Codex | Copilot | Antigravity | Meta) {
                     listings.insert(
@@ -312,10 +383,15 @@ impl AppState {
             Discovery::NativeUnavailable => (self.native_fallback(account, previous), true),
             Discovery::CompatibleUnavailable => {
                 tracing::warn!(pool = %account.pool(), "model listing unavailable, keeping the previous catalog");
-                let mut kept = compatible_fallback(account, previous);
-                self.with_catalog_facts(account, &mut kept);
-                (kept, account.models.is_empty())
+                (
+                    self.compatible_kept(account, previous),
+                    account.models.is_empty(),
+                )
             }
+            Discovery::NotAsked if matches!(account.provider, Codex | Copilot | Antigravity) => {
+                (self.native_fallback(account, previous), false)
+            }
+            Discovery::NotAsked => (self.compatible_kept(account, previous), false),
         };
         // A fallback or explicit list is also account-specific.
         if account.provider == Antigravity && !listings.contains_key(&account.id) {
@@ -327,6 +403,12 @@ impl AppState {
         }
         available.retain(|m| account.offers_model(&m.id));
         (available, failed)
+    }
+
+    fn compatible_kept(&self, account: &AccountCredential, previous: &[Model]) -> Vec<Model> {
+        let mut kept = compatible_fallback(account, previous);
+        self.with_catalog_facts(account, &mut kept);
+        kept
     }
 
     fn native_fallback(&self, account: &AccountCredential, previous: &[Model]) -> Vec<Model> {
@@ -372,7 +454,9 @@ impl AppState {
         *published = published_rows(models, &config);
     }
 
-    fn record_refresh(&self, only: Option<&str>, stale: BTreeMap<String, bool>) {
+    /// `stale` says for each pool whether its listing failed, `None` when no
+    /// account of the pool was asked.
+    fn record_refresh(&self, only: Option<&str>, stale: BTreeMap<String, Option<bool>>) {
         let now = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
@@ -380,6 +464,7 @@ impl AppState {
             .model_listings
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let before = listings.clone();
         match only {
             Some(pool) => {
                 listings.remove(pool);
@@ -387,13 +472,32 @@ impl AppState {
             None => listings.clear(),
         }
         listings.extend(stale.into_iter().map(|(pool, stale)| {
-            (
-                pool,
-                ModelListing {
-                    refreshed_at: now.clone(),
-                    stale,
-                },
-            )
+            let before = before.get(&pool);
+            let mut listing = ModelListing {
+                refreshed_at: now.clone(),
+                stale: stale == Some(true),
+                failures: 0,
+                retry_at: None,
+            };
+            if let (None, Some(before)) = (stale, before) {
+                listing.refreshed_at.clone_from(&before.refreshed_at);
+            }
+            if listing.stale {
+                let failures = before.map_or(0, |before| before.failures);
+                let waiting = before
+                    .and_then(|before| before.retry_at)
+                    .filter(|retry_at| *retry_at > Instant::now());
+                // A refresh something else asked for before the retry is due
+                // does not widen the delay.
+                (listing.failures, listing.retry_at) = if waiting.is_some() {
+                    (failures, waiting)
+                } else {
+                    let failures = failures.saturating_add(1);
+                    let delay = listing_retry_delay(failures);
+                    (failures, Some(Instant::now() + delay))
+                };
+            }
+            (pool, listing)
         }));
     }
 }
@@ -434,8 +538,20 @@ fn auto_row(name: &str, auto: &AutoModel, models: &BTreeMap<String, Model>) -> O
     })
 }
 
+/// Whether the catalog of `account` comes from its provider's live listing.
+fn lists_live(account: &AccountCredential) -> bool {
+    use SubscriptionProvider::*;
+    match account.provider {
+        Codex | Copilot | Meta | OpencodeGo | OpenaiCompatible | Qwen => true,
+        Antigravity => account.models.is_empty(),
+        _ => false,
+    }
+}
+
 enum Discovery {
     Bundled,
+    /// The account is disabled and its provider was not asked again.
+    NotAsked,
     Live(Vec<Model>),
     NativeUnavailable,
     CompatibleUnavailable,
@@ -514,5 +630,19 @@ fn catalog_rows(provider: SubscriptionProvider, live: &mut [Model]) -> AccountLi
             AccountListing::Antigravity(live.iter().map(|m| (m.id.clone(), m.clone())).collect())
         }
         _ => AccountListing::Ids(live.iter().map(|m| m.id.clone()).collect()),
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::listing_retry_delay;
+
+    #[test]
+    fn listing_retries_widen_up_to_an_hour() {
+        let minutes: Vec<_> = (1..=8)
+            .map(|n| listing_retry_delay(n).as_secs() / 60)
+            .collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(listing_retry_delay(u32::MAX).as_secs(), 3600);
     }
 }

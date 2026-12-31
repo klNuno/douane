@@ -263,7 +263,7 @@ pub async fn update_account(
 }
 
 async fn apply_account_patch(
-    state: &AppState,
+    state: &Arc<AppState>,
     id: &str,
     account: Option<AccountMutation>,
     endpoint: Option<EndpointPatch>,
@@ -271,11 +271,19 @@ async fn apply_account_patch(
     // A rejected endpoint change must leave the account fields untouched.
     if let Some(endpoint) = endpoint {
         state.accounts.update_endpoint(id, endpoint).await?;
+        if let Some(account) = state.accounts.get(id).await {
+            state.forget_listing_failures(Some(account.pool()));
+        }
         state.refresh_models().await;
     }
     match account {
         Some(account) => {
-            state
+            let was_disabled = state
+                .accounts
+                .get(id)
+                .await
+                .is_some_and(|account| !account.enabled);
+            let summary = state
                 .accounts
                 .update(
                     id,
@@ -284,7 +292,21 @@ async fn apply_account_patch(
                     account.reserve,
                     account.reserve_windows,
                 )
-                .await
+                .await?;
+            // The catalog skips disabled accounts: read this one's now, apart
+            // from the request so a client that hangs up does not end it.
+            if was_disabled
+                && let Some(account) = state.accounts.get(id).await
+                && account.enabled
+            {
+                state.forget_listing_failures(Some(account.pool()));
+                let state = Arc::clone(state);
+                let _ = tokio::spawn(async move {
+                    state.refresh_models_in(Some(account.pool())).await;
+                })
+                .await;
+            }
+            Ok(summary)
         }
         None => state
             .accounts

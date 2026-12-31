@@ -1,6 +1,11 @@
 use super::{
     AccountCredential, AppState, BTreeSet, Discovery, Model, SubscriptionProvider, Value, json,
 };
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// How long an account whose key or budget was refused is not probed again.
+const PROBE_PAUSE: Duration = Duration::from_secs(6 * 3600);
 
 impl AppState {
     pub(super) async fn compatible_models(&self, account: &AccountCredential) -> Discovery {
@@ -110,6 +115,28 @@ impl AppState {
             .ok()
     }
 
+    /// Whether the endpoint refused this account's key or budget less than
+    /// [`PROBE_PAUSE`] ago. A change to the endpoint or a refresh asked by hand
+    /// ends the pause.
+    fn probes_paused(&self, account: &AccountCredential, now: Instant) -> bool {
+        self.probe_refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&account.id)
+            .is_some_and(|(revision, refused_at)| {
+                *revision == account.endpoint_revision
+                    && now.saturating_duration_since(*refused_at) < PROBE_PAUSE
+            })
+    }
+
+    /// Lets the next refresh probe the accounts whose key or budget was refused.
+    pub fn forget_probe_refusals(&self) {
+        self.probe_refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// Fills the effort levels of `available` rows named in `probe`, asking
     /// the endpoint only for the models this account has not answered yet.
     async fn reasoning_levels_for(
@@ -119,6 +146,7 @@ impl AppState {
         probe: &BTreeSet<&str>,
         available: &mut [Model],
     ) {
+        use crate::openai_reasoning::Probe;
         use futures_util::StreamExt;
         let known = |model: &str| {
             self.reasoning_levels
@@ -132,37 +160,53 @@ impl AppState {
             .filter(|m| probe.contains(m.id.as_str()) && known(&m.id).is_none())
             .map(|m| m.id.clone())
             .collect();
-        if !missing.is_empty() {
+        if !missing.is_empty() && !self.probes_paused(account, Instant::now()) {
             let url = crate::relay::endpoint(base, "/v1/chat/completions");
             let headers = crate::relay::upstream_headers(account, &axum::http::HeaderMap::new());
-            let answers: Vec<(String, crate::openai_reasoning::Probe)> =
-                futures_util::stream::iter(missing)
-                    .map(|model| {
-                        let (url, headers) = (url.clone(), headers.clone());
-                        async move {
-                            let answer = crate::openai_reasoning::probe(
-                                &self.client,
-                                &url,
-                                headers,
-                                &account.metadata,
-                                &model,
-                            )
-                            .await;
-                            (model, answer)
+            // Once the key or the budget is refused, the models not asked yet
+            // would get the same answer.
+            let refused = std::sync::atomic::AtomicBool::new(false);
+            let refused = &refused;
+            let answers: Vec<(String, Probe)> = futures_util::stream::iter(missing)
+                .map(|model| {
+                    let (url, headers) = (url.clone(), headers.clone());
+                    async move {
+                        if refused.load(Ordering::Relaxed) {
+                            return (model, Probe::Refused);
                         }
-                    })
-                    .buffer_unordered(crate::openai_reasoning::PROBE_CONCURRENCY)
-                    .collect()
-                    .await;
+                        let answer = crate::openai_reasoning::probe(
+                            &self.client,
+                            &url,
+                            headers,
+                            &account.metadata,
+                            &model,
+                        )
+                        .await;
+                        refused.fetch_or(answer == Probe::Refused, Ordering::Relaxed);
+                        (model, answer)
+                    }
+                })
+                .buffer_unordered(crate::openai_reasoning::PROBE_CONCURRENCY)
+                .collect()
+                .await;
+            if refused.load(Ordering::Relaxed) {
+                self.probe_refusals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        account.id.clone(),
+                        (account.endpoint_revision, Instant::now()),
+                    );
+            }
             let mut cache = self
                 .reasoning_levels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for (model, answer) in answers {
                 let levels = match answer {
-                    crate::openai_reasoning::Probe::Levels(levels) => levels,
-                    crate::openai_reasoning::Probe::Silent => vec![],
-                    crate::openai_reasoning::Probe::Retry => continue,
+                    Probe::Levels(levels) => levels,
+                    Probe::Silent => vec![],
+                    Probe::Retry | Probe::Refused => continue,
                 };
                 cache.insert((account.id.clone(), model), levels);
             }

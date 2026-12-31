@@ -121,15 +121,16 @@ async fn run(
             }
             // Every catalog is read again each hour, so a model a provider
             // adds or retires shows without a restart; a live model listing
-            // that failed is read again every minute.
+            // that failed is read again after a delay that doubles from one
+            // minute.
             if pass.is_multiple_of(240) {
                 let retention = douane::quota_history::RETENTION_DAYS * 86400;
                 poller
                     .ledger
                     .prune_samples(time::OffsetDateTime::now_utc().unix_timestamp() - retention);
                 poller.refresh_models().await;
-            } else if pass.is_multiple_of(4) {
-                for pool in poller.stale_pools() {
+            } else {
+                for pool in poller.stale_pools_due(std::time::Instant::now()) {
                     poller.refresh_models_in(Some(&pool)).await;
                 }
             }
