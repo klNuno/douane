@@ -970,6 +970,65 @@ async fn a_spent_budget_stops_the_level_probes_of_the_account() {
 }
 
 #[tokio::test]
+async fn a_messages_endpoint_is_asked_with_an_anthropic_version() {
+    // Anthropic answers 400 to any request without the header, its listing
+    // included: such a route had no model and was asked again for ever.
+    let versions = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let version = |headers: &HeaderMap| {
+        let value = headers.get("anthropic-version")?;
+        Some(value.to_str().unwrap().to_owned())
+    };
+    let seen = versions.clone();
+    let server = serve(
+        Router::new()
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| async move {
+                    if version(&headers).is_none() {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    Json(json!({"data":[{"type":"model","id":"claude-opus-5-6"}]})).into_response()
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(move |headers: HeaderMap| async move {
+                    seen.lock().unwrap().push(version(&headers));
+                    Json(json!({"id":"msg_1","type":"message","role":"assistant",
+                        "model":"claude-opus-5-6","content":[{"type":"text","text":"ok"}],
+                        "stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}))
+                }),
+            ),
+    )
+    .await;
+    let mut account = endpoint("credits", &server.url, "key");
+    account["dialect"] = json!("messages");
+    let gateway = Gateway::new(&[account]).await;
+    assert!(gateway.state.stale_pools().is_empty());
+    assert_eq!(gateway.model_ids().await, ["credits/claude-opus-5-6"]);
+
+    // A Chat client does not send the header; a version it sends is kept.
+    let (status, _) = gateway
+        .post("/v1/chat/completions", chat("credits/claude-opus-5-6"))
+        .await;
+    assert_eq!(status, 200);
+    let sent = gateway
+        .client
+        .post(format!("{}/v1/messages", gateway.server.url))
+        .header("anthropic-version", "2099-01-01")
+        .json(&json!({"model":"credits/claude-opus-5-6","max_tokens":8,
+            "messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 200);
+    assert_eq!(
+        *versions.lock().unwrap(),
+        [Some("2023-06-01".to_owned()), Some("2099-01-01".to_owned())]
+    );
+}
+
+#[tokio::test]
 async fn a_pool_refresh_rereads_only_that_pool() {
     // The Models page refreshes one provider at a time: the others keep
     // their rows even when their own listing would now answer differently.
