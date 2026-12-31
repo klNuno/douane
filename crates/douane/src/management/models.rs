@@ -31,6 +31,8 @@ pub async fn refresh_models(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RefreshModels>,
 ) -> Json<Value> {
+    state.forget_probe_refusals();
+    state.forget_listing_failures(query.pool.as_deref());
     state.refresh_models_in(query.pool.as_deref()).await;
     model_listing(&state).await
 }

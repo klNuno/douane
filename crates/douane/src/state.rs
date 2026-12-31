@@ -68,6 +68,12 @@ pub struct AppState {
     /// account and model, read once and kept across refreshes. Empty when it
     /// answered without a list.
     reasoning_levels: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// Accounts asked for their models since the start, with the endpoint
+    /// revision they were asked at.
+    models_asked: Mutex<BTreeMap<String, u64>>,
+    /// Accounts whose key or budget refused a level probe, with their
+    /// endpoint revision and the time of the refusal.
+    probe_refusals: Mutex<BTreeMap<String, (u64, std::time::Instant)>>,
     /// Model facts from models.dev for API-key routes, kept next to the
     /// database and refreshed at most daily by the poller.
     pub model_catalog: crate::models_dev::ModelCatalog,
@@ -160,6 +166,8 @@ impl AppState {
             refused: Mutex::new(BTreeMap::new()),
             listed: Mutex::new(BTreeMap::new()),
             reasoning_levels: Mutex::new(BTreeMap::new()),
+            models_asked: Mutex::new(BTreeMap::new()),
+            probe_refusals: Mutex::new(BTreeMap::new()),
             model_catalog,
             codex_client_version: Mutex::new(models::CodexVersion::FLOOR),
             codex_version_raise: tokio::sync::Mutex::new(()),

@@ -790,6 +790,186 @@ async fn a_failed_listing_keeps_the_previous_catalog() {
 }
 
 #[tokio::test]
+async fn a_failed_listing_is_reread_after_a_widening_delay() {
+    // A route whose listing always failed was reread every minute for weeks.
+    let server = serve(Router::new().route(
+        "/v1/models",
+        get(|| async { StatusCode::UNAUTHORIZED.into_response() }),
+    ))
+    .await;
+    let gateway = Gateway::new(&[endpoint("broken", &server.url, "key")]).await;
+    let first_retry = |seconds| {
+        let at = std::time::Instant::now() + Duration::from_secs(seconds);
+        gateway.state.stale_pools_due(at)
+    };
+    assert!(first_retry(40).is_empty());
+    assert_eq!(first_retry(80), ["broken"]);
+    // Refreshes asked for other reasons do not widen the delay.
+    for _ in 0..6 {
+        gateway.state.refresh_models().await;
+    }
+    assert_eq!(first_retry(80), ["broken"]);
+    assert_eq!(gateway.state.stale_pools(), ["broken"]);
+}
+
+#[tokio::test]
+async fn a_disabled_account_does_not_hold_a_model_the_others_lost() {
+    let listed = Arc::new(Mutex::new(vec!["a", "b"]));
+    let ids = listed.clone();
+    let server = serve(Router::new().route(
+        "/v1/models",
+        get(move || {
+            let data: Vec<Value> = ids
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|id| json!({"id":id}))
+                .collect();
+            async move { Json(json!({ "data": data })) }
+        }),
+    ))
+    .await;
+    let gateway = Gateway::new(&[
+        endpoint("shared", &server.url, "one"),
+        endpoint("shared", &server.url, "two"),
+    ])
+    .await;
+    let accounts = gateway.admin(reqwest::Method::GET, "/accounts", None).await;
+    let id = accounts["accounts"][0]["id"].as_str().unwrap();
+    gateway
+        .admin(
+            reqwest::Method::PATCH,
+            &format!("/accounts/{id}"),
+            Some(json!({"enabled":false})),
+        )
+        .await;
+    assert_eq!(gateway.model_ids().await, ["shared/a", "shared/b"]);
+    listed.lock().unwrap().pop();
+    gateway.state.refresh_models().await;
+    assert_eq!(gateway.model_ids().await, ["shared/a"]);
+}
+
+#[tokio::test]
+async fn a_disabled_account_is_not_asked_for_its_models() {
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = reads.clone();
+    let server = serve(Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap| {
+            let key = headers["authorization"].to_str().unwrap().to_owned();
+            seen.lock().unwrap().push(key);
+            async { Json(json!({"data":[{"id":"a"}]})) }
+        }),
+    ))
+    .await;
+    let gateway = Gateway::new(&[
+        endpoint("alone", &server.url, "off"),
+        endpoint("shared", &server.url, "on"),
+    ])
+    .await;
+    let accounts = gateway.admin(reqwest::Method::GET, "/accounts", None).await;
+    let id = accounts["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["route"] == "alone")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/accounts/{id}");
+    let switch = |enabled: bool| {
+        gateway.admin(
+            reqwest::Method::PATCH,
+            &path,
+            Some(json!({ "enabled": enabled })),
+        )
+    };
+    let rows = || async {
+        let models = gateway.state.models.read().await;
+        models.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+    };
+    switch(false).await;
+    reads.lock().unwrap().clear();
+    let read_at = || {
+        gateway.state.model_listings.lock().unwrap()["alone"]
+            .refreshed_at
+            .clone()
+    };
+    let before = read_at();
+
+    gateway.state.refresh_models().await;
+    assert_eq!(read_at(), before);
+    assert_eq!(*reads.lock().unwrap(), ["Bearer on"]);
+    assert_eq!(rows().await, ["alone/a", "shared/a"]);
+    assert!(gateway.state.stale_pools().is_empty());
+
+    // Enabled again, it is read at once rather than at the next hourly pass.
+    reads.lock().unwrap().clear();
+    switch(true).await;
+    assert_eq!(*reads.lock().unwrap(), ["Bearer off"]);
+    switch(true).await;
+    assert_eq!(reads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_spent_budget_stops_the_level_probes_of_the_account() {
+    // Two Mistral keys without budget got 28 probes each, every hour.
+    let probes = Arc::new(Mutex::new(0));
+    let seen = probes.clone();
+    let server = serve(
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    let rows: Vec<Value> = (0..28)
+                        .map(|n| json!({"id":format!("m{n}"),"capabilities":{"completion_chat":true,"reasoning":true}}))
+                        .collect();
+                    Json(json!({ "data": rows }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    *seen.lock().unwrap() += 1;
+                    async {
+                        (
+                            StatusCode::PAYMENT_REQUIRED,
+                            Json(json!({"message":"API budget exhausted."})),
+                        )
+                    }
+                }),
+            ),
+    )
+    .await;
+    let gateway = Gateway::new(&[endpoint("mistral", &server.url, "key")]).await;
+    let first = *probes.lock().unwrap();
+    assert!((1..=4).contains(&first), "{first} probes");
+    assert_eq!(gateway.model_ids().await.len(), 28);
+    gateway.state.refresh_models().await;
+    assert_eq!(*probes.lock().unwrap(), first);
+
+    // A refresh asked by hand tries again.
+    gateway
+        .admin(reqwest::Method::POST, "/models/refresh", None)
+        .await;
+    let by_hand = *probes.lock().unwrap();
+    assert!(by_hand > first);
+
+    // A new key may have a budget: it is asked again.
+    let accounts = gateway.admin(reqwest::Method::GET, "/accounts", None).await;
+    let id = accounts["accounts"][0]["id"].as_str().unwrap();
+    gateway
+        .admin(
+            reqwest::Method::PATCH,
+            &format!("/accounts/{id}"),
+            Some(json!({"api_key":"another"})),
+        )
+        .await;
+    assert!(*probes.lock().unwrap() > by_hand);
+}
+
+#[tokio::test]
 async fn a_pool_refresh_rereads_only_that_pool() {
     // The Models page refreshes one provider at a time: the others keep
     // their rows even when their own listing would now answer differently.

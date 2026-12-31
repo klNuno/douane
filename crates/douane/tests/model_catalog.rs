@@ -306,9 +306,10 @@ async fn a_compatible_endpoint_takes_efforts_limits_and_names_from_the_catalog()
     assert!(house["context_length"].is_null());
     assert_eq!(house["name"], "house-model");
 
-    // Once the budget is back, the next refresh asks again, and what the
-    // endpoint names wins over the catalog.
+    // Once the budget is back, a refresh asked by hand probes again, and what
+    // the endpoint names wins over the catalog.
     upstream.spent.store(false, Ordering::SeqCst);
+    gateway.state.forget_probe_refusals();
     gateway.state.refresh_models().await;
     let deepseek = gateway.row("mistral/deepseek-v4-1-flash-1017").await;
     assert_eq!(

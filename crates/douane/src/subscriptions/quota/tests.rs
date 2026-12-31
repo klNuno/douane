@@ -1711,6 +1711,58 @@ fn retry_delay_widens_up_to_its_cap() {
 }
 
 #[tokio::test]
+async fn a_disabled_account_is_read_once_a_day() {
+    // Three disabled accounts were read every five minutes, or every half
+    // hour when the provider refused them.
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(AccountStore::open(directory.path()).unwrap());
+    let summary = store
+        .import(
+            json!({"type":"antigravity","access_token":"fixture","project_id":"fixture-project"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let id = summary.id.as_str();
+    let enable = |enabled| store.update(id, None, Some(enabled), None, None);
+    enable(false).await.unwrap();
+    let service = QuotaService::new(reqwest::Client::new(), store.clone());
+    let interval = time::Duration::minutes(5);
+    let hours = time::Duration::hours;
+    let now = time::OffsetDateTime::now_utc();
+    assert_eq!(service.due(interval, now).await, [id]);
+
+    let results = [
+        Ok(Observation {
+            received: now,
+            windows: parse_antigravity(
+                &json!({"groups":[{"displayName":"Models","buckets":[{"remainingFraction":0.3,"resetTime":"2030-10-04T12:00:00Z"}]}]}),
+                observed(),
+            ),
+            plan: None,
+            subscription: None,
+            credits: Vec::new(),
+            organization_id: None,
+        }),
+        Err(SubscriptionError::Upstream(403)),
+    ];
+    for result in results {
+        enable(false).await.unwrap();
+        let account = store.get(id).await.unwrap();
+        service
+            .complete_refresh(id, &account, result, Trigger::Background)
+            .await
+            .unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        assert!(service.due(interval, now + hours(23)).await.is_empty());
+        assert_eq!(service.due(interval, now + hours(25)).await, [id]);
+        // Enabled again, it is back on the usual schedule.
+        enable(true).await.unwrap();
+        assert_eq!(service.due(interval, now + hours(1)).await, [id]);
+    }
+}
+
+#[tokio::test]
 async fn background_failures_stay_quiet_back_off_and_clear_on_success() {
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(AccountStore::open(directory.path()).unwrap());
