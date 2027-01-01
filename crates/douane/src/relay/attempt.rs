@@ -264,7 +264,26 @@ async fn first_retry(state: &AppState, tried: &[(String, String)]) -> Option<Off
     first
 }
 
-const CREDIT_SPENT: &str = "upstream API credits are used up";
+pub(super) const CREDIT_SPENT: &str = "upstream API credits are used up";
+
+/// Rests an account whose API credits have run out.
+pub(super) async fn rest_spent(
+    state: &AppState,
+    account: &AccountCredential,
+    call: &mut CallGuard,
+    received: OffsetDateTime,
+) {
+    call.fail(CREDIT_SPENT);
+    tracing::warn!(
+        provider = account.pool(),
+        account = account.id,
+        model = %call.call.model,
+        "the API credits of this account are used up or unpaid"
+    );
+    let mut refusal = credit_refusal(received);
+    refusal.budget_revision = Some(account.budget_revision);
+    let _ = state.accounts.record_refusal(&account.id, refusal).await;
+}
 
 enum SuccessBody {
     Stream(UpstreamBody),
@@ -565,19 +584,10 @@ async fn refusal(
         call.observe(value);
     }
     if let Some(value) = &parsed
-        && (credit_spent(account.provider, last_status.as_u16(), value)
+        && ((last_status == StatusCode::BAD_REQUEST && credit_spent(account.provider, value))
             || (account.api_key && last_status == StatusCode::PAYMENT_REQUIRED))
     {
-        call.fail(CREDIT_SPENT);
-        tracing::warn!(
-            provider = account.pool(),
-            account = account.id,
-            model = %model,
-            "the API credits of this account are used up or unpaid"
-        );
-        let mut refusal = credit_refusal(received);
-        refusal.budget_revision = Some(account.budget_revision);
-        let _ = state.accounts.record_refusal(&account.id, refusal).await;
+        rest_spent(state, account, call, received).await;
         return Attempt::Spent;
     }
     let diagnostic = parsed.as_ref().and_then(crate::refusal::image_limit);
