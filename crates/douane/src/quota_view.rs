@@ -538,6 +538,7 @@ mod tests {
             reserve_percent: None,
             reserve_windows: vec![],
             route: None,
+            api_key: false,
             base_url: None,
             dialect: None,
             image_limit: None,

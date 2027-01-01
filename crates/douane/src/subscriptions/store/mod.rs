@@ -295,6 +295,26 @@ impl AccountStore {
         .await
     }
 
+    /// Opens an API key again once its credits are known to be back: the
+    /// refusals received before then no longer say anything.
+    pub(crate) async fn reopen_credit(&self, id: &str, back: time::OffsetDateTime) {
+        let outdated = |refusal: &Refusal| {
+            refusal.kind == RefusalKind::Quota
+                && parse_timestamp(&refusal.started_at).is_some_and(|at| at < back)
+        };
+        let refused = self
+            .get(id)
+            .await
+            .is_some_and(|account| account.quota.refusals.iter().any(outdated));
+        if refused {
+            let _ = self
+                .modify(id, |account| {
+                    account.quota.refusals.retain(|r| !outdated(r))
+                })
+                .await;
+        }
+    }
+
     pub async fn cooldown(
         &self,
         id: &str,

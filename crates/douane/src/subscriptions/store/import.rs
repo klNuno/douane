@@ -210,8 +210,15 @@ fn prepare_restore(
     Ok(account)
 }
 /// Two records name the same sign-in: same provider and same account id or
-/// email. Custom endpoints carry neither and never match this way.
+/// email. Custom endpoints carry neither and never match this way. An API key
+/// is its own identity: its owner's subscription is another account.
 pub(super) fn same_identity(existing: &AccountCredential, account: &AccountCredential) -> bool {
+    if existing.api_key || account.api_key {
+        return existing.api_key
+            && account.api_key
+            && existing.provider == account.provider
+            && existing.access_token == account.access_token;
+    }
     existing.provider == account.provider
         && ((account.account_id.is_some() && existing.account_id == account.account_id)
             || (account.email.is_some() && existing.email == account.email))
@@ -428,6 +435,11 @@ pub(super) fn parse_import(
         },
     )
     .ok_or(SubscriptionError::InvalidImport("missing access token"))?;
+    // Anthropic's own prefixes settle it; the field's name does otherwise.
+    let api_key = provider == SubscriptionProvider::Claude
+        && !access_token.starts_with("sk-ant-oat")
+        && (access_token.starts_with("sk-ant-api")
+            || text(token, &["access_token", "accessToken"]).is_none());
     let expires_at = text(token, &["expired", "expiry", "expires_at", "expiration"])
         .or_else(|| {
             token
@@ -505,7 +517,16 @@ pub(super) fn parse_import(
     }
     let created = now();
     let subscription = subscription_from_value(provider, token, "credential")
-        .or_else(|| subscription_from_value(provider, &value, "credential"));
+        .or_else(|| subscription_from_value(provider, &value, "credential"))
+        .or_else(|| {
+            api_key.then(|| SubscriptionTier {
+                id: "api".into(),
+                label: "Claude API".into(),
+                multiplier: None,
+                default_weight: None,
+                source: "credential".into(),
+            })
+        });
     let mut account = AccountCredential {
         id: random_id(),
         name: String::new(),
@@ -514,7 +535,8 @@ pub(super) fn parse_import(
         budget_revision: rand::random(),
         endpoint_revision: rand::random(),
         access_token,
-        refresh_token: text(token, &["refresh_token", "refreshToken"]),
+        api_key,
+        refresh_token: text(token, &["refresh_token", "refreshToken"]).filter(|_| !api_key),
         dca_token: if provider == SubscriptionProvider::Meta {
             text(token, &["dca_token"])
                 .or_else(|| text(token, &["access_token"]).filter(|t| t.starts_with("dca:")))

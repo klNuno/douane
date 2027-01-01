@@ -448,7 +448,10 @@ pub(crate) fn upstream_headers(account: &AccountCredential, incoming: &HeaderMap
         SubscriptionProvider::Claude | SubscriptionProvider::Kimi => {
             out.entry("anthropic-version")
                 .or_insert(header::HeaderValue::from_static("2023-06-01"));
-            if account.provider == SubscriptionProvider::Claude {
+            if account.api_key {
+                // An API key is no OAuth session, whatever its client sends.
+                drop_oauth_beta(&mut out);
+            } else if account.provider == SubscriptionProvider::Claude {
                 merge_anthropic_betas(&mut out);
                 out.entry("user-agent")
                     .or_insert(header::HeaderValue::from_static(CLAUDE_USER_AGENT));
@@ -566,18 +569,31 @@ pub(crate) fn uses_codex_catalog(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v == "codex")
 }
 
-fn merge_anthropic_betas(headers: &mut HeaderMap) {
-    let mut betas: Vec<_> = headers
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+fn anthropic_betas(headers: &HeaderMap) -> Vec<&str> {
+    headers
         .get_all("anthropic-beta")
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(',').map(str::trim))
         .filter(|beta| !beta.is_empty())
-        .collect();
-    for required in ["oauth-2025-04-20", "claude-code-20250219"]
-        .into_iter()
-        .rev()
-    {
+        .collect()
+}
+
+fn drop_oauth_beta(headers: &mut HeaderMap) {
+    let mut betas = anthropic_betas(headers);
+    betas.retain(|beta| *beta != OAUTH_BETA);
+    let kept = betas.join(",");
+    headers.remove("anthropic-beta");
+    if let Some(value) = (!kept.is_empty()).then(|| kept.parse().ok()).flatten() {
+        headers.insert("anthropic-beta", value);
+    }
+}
+
+fn merge_anthropic_betas(headers: &mut HeaderMap) {
+    let mut betas = anthropic_betas(headers);
+    for required in [OAUTH_BETA, "claude-code-20250219"].into_iter().rev() {
         if !betas.contains(&required) {
             betas.insert(0, required);
         }

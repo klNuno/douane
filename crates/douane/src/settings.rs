@@ -59,7 +59,9 @@ pub struct Server {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Dashboard-only balance readings by account id. Never used for routing.
+    /// Balances read on Anthropic's or OpenAI's site, by account id. They show
+    /// on the dashboard; for a Claude API key Douane also takes off what its
+    /// calls cost since, and spends the key before its credits expire.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub api_credits: BTreeMap<String, ApiCredit>,
     pub strategy: crate::scheduler::Strategy,
@@ -514,7 +516,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn api_credits_accept_zero_and_round_trip_without_changing_routing() {
+    fn api_credits_accept_zero_and_round_trip() {
         let input = r#"[api_credits.sample]
 remaining_usd = 0.0
 limit_usd = 100.0

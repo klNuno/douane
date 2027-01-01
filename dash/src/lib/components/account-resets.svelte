@@ -31,7 +31,7 @@
 		return t('resets.held.now');
 	}
 	let dialog = $state<HTMLDialogElement>();
-	let supported = $derived(account.enabled && ['claude', 'codex'].includes(account.provider));
+	let supported = $derived(account.enabled && !account.api_key && ['claude', 'codex'].includes(account.provider));
 	let storageKey = $derived(`douane-reset-${account.id}`);
 	let canReset = $derived(availability?.status === 'ready' && (availability.available_count ?? 0) > 0);
 	async function check() {

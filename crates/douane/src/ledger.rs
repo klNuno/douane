@@ -101,6 +101,8 @@ enum Command {
     Record(Call),
     Refusal(SessionRefusal, oneshot::Sender<bool>),
     Alerted(SessionRefusal),
+    Spend(String, i64, f64),
+    Spent(String, i64, oneshot::Sender<f64>),
     Samples(Vec<QuotaSample>),
     History(i64, i64, oneshot::Sender<Vec<QuotaSample>>),
     Prune(i64),
@@ -136,7 +138,7 @@ impl Ledger {
             !db.is_readonly("main")?,
             "request database must be writable by the service user"
         );
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS subscription_calls(id TEXT PRIMARY KEY,started_at TEXT NOT NULL,provider TEXT NOT NULL,account_id TEXT NOT NULL,model TEXT NOT NULL,status INTEGER NOT NULL,latency_ms INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,error TEXT,cache_read_tokens INTEGER NOT NULL DEFAULT 0,cache_write_tokens INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS subscription_calls_time ON subscription_calls(started_at DESC); CREATE TABLE IF NOT EXISTS quota_samples(at INTEGER NOT NULL,account_id TEXT NOT NULL,window_id TEXT NOT NULL,remaining REAL NOT NULL,reset_at INTEGER); CREATE INDEX IF NOT EXISTS quota_samples_series ON quota_samples(account_id,window_id,at); CREATE INDEX IF NOT EXISTS quota_samples_time ON quota_samples(at); CREATE TABLE IF NOT EXISTS session_refusals(at TEXT NOT NULL,account_id TEXT NOT NULL,provider TEXT NOT NULL,status INTEGER NOT NULL,code TEXT NOT NULL,detail TEXT NOT NULL,token_expires_at TEXT NOT NULL,alerted INTEGER NOT NULL DEFAULT 0,UNIQUE(account_id,token_expires_at,status,code));")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS subscription_calls(id TEXT PRIMARY KEY,started_at TEXT NOT NULL,provider TEXT NOT NULL,account_id TEXT NOT NULL,model TEXT NOT NULL,status INTEGER NOT NULL,latency_ms INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,error TEXT,cache_read_tokens INTEGER NOT NULL DEFAULT 0,cache_write_tokens INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS subscription_calls_time ON subscription_calls(started_at DESC); CREATE TABLE IF NOT EXISTS quota_samples(at INTEGER NOT NULL,account_id TEXT NOT NULL,window_id TEXT NOT NULL,remaining REAL NOT NULL,reset_at INTEGER); CREATE INDEX IF NOT EXISTS quota_samples_series ON quota_samples(account_id,window_id,at); CREATE INDEX IF NOT EXISTS quota_samples_time ON quota_samples(at); CREATE TABLE IF NOT EXISTS api_spend(account_id TEXT NOT NULL,at INTEGER NOT NULL,usd REAL NOT NULL); CREATE INDEX IF NOT EXISTS api_spend_account ON api_spend(account_id,at); CREATE TABLE IF NOT EXISTS session_refusals(at TEXT NOT NULL,account_id TEXT NOT NULL,provider TEXT NOT NULL,status INTEGER NOT NULL,code TEXT NOT NULL,detail TEXT NOT NULL,token_expires_at TEXT NOT NULL,alerted INTEGER NOT NULL DEFAULT 0,UNIQUE(account_id,token_expires_at,status,code));")?;
         for (name, definition) in [
             ("client_id", "TEXT"),
             ("request_id", "TEXT"),
@@ -187,6 +189,12 @@ impl Ledger {
                     },
                     Command::Alerted(r) => {
                         if let Err(e)=db.execute("UPDATE session_refusals SET alerted=1 WHERE account_id=?1 AND token_expires_at=?2",[&r.account_id,&r.token_expires_at]) { tracing::warn!(error=%e,"could not persist a session alert"); }
+                    },
+                    Command::Spend(account,at,usd) => {
+                        if let Err(e)=db.execute("INSERT INTO api_spend(account_id,at,usd) VALUES (?1,?2,?3)",params![account,at,usd]) { tracing::warn!(error=%e,"could not persist an API cost"); }
+                    },
+                    Command::Spent(account,since,reply) => {
+                        let _=reply.send(db.query_row("SELECT coalesce(sum(usd),0.0) FROM api_spend WHERE account_id=?1 AND at>=?2",params![account,since],|r| r.get(0)).unwrap_or_default());
                     },
                     Command::Samples(samples) => {
                         if let Err(e)=insert_samples(&mut db,&samples) { tracing::warn!(error=%e,"could not persist quota samples"); }
@@ -282,6 +290,27 @@ impl Ledger {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(Command::Stats(since, tx)).await.is_err() {
             return ClientStats::default();
+        }
+        rx.await.unwrap_or_default()
+    }
+    /// Keeps what a call on an API key cost, at Anthropic's list price.
+    pub fn record_spend(&self, account_id: &str, usd: f64) {
+        let at = time::OffsetDateTime::now_utc().unix_timestamp();
+        if usd > 0.0
+            && self
+                .tx
+                .try_send(Command::Spend(account_id.to_owned(), at, usd))
+                .is_err()
+        {
+            self.dropped_logs.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    /// What the calls of an API key cost since a moment, in dollars.
+    pub async fn spent_usd(&self, account_id: &str, since: time::OffsetDateTime) -> f64 {
+        let (tx, rx) = oneshot::channel();
+        let query = Command::Spent(account_id.to_owned(), since.unix_timestamp(), tx);
+        if self.tx.send(query).await.is_err() {
+            return 0.0;
         }
         rx.await.unwrap_or_default()
     }

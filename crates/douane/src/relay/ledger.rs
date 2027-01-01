@@ -45,6 +45,8 @@ pub(crate) struct CallGuard {
     /// The cache writes kept for an hour, which cost more than the others.
     hour_writes: u64,
     clients: Option<(Arc<crate::clients::Clients>, u64)>,
+    /// What an API key's call costs; a subscription's call has no price.
+    price: Option<crate::models_dev::Price>,
     /// Whether the call spends the account's allowance, and so the shares.
     metered: bool,
 }
@@ -69,6 +71,7 @@ impl CallGuard {
             uncached_input: None,
             hour_writes: 0,
             clients: None,
+            price: None,
             metered: !account.unmetered(model),
         }
     }
@@ -79,6 +82,12 @@ impl CallGuard {
             previous.call.is_retry = true;
             self.call.request_id.clone_from(&previous.call.request_id);
         }
+        self
+    }
+
+    /// Charges the call to the credits of an API key.
+    pub fn priced(mut self, price: Option<crate::models_dev::Price>) -> Self {
+        self.price = price;
         self
     }
 
@@ -187,6 +196,12 @@ impl Drop for CallGuard {
             clients.call_finished(
                 *ticket,
                 crate::clients::call_weight(&self.call, self.hour_writes),
+            );
+        }
+        if let Some(price) = &self.price {
+            self.ledger.record_spend(
+                &self.call.account_id,
+                price.cost(&self.call, self.hour_writes),
             );
         }
         self.ledger.record(std::mem::take(&mut self.call));

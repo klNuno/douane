@@ -1,0 +1,413 @@
+//! Claude API keys spent like subscriptions, against loopback upstreams.
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use douane::{settings::Config, state::AppState};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, task::JoinHandle};
+
+const LOW: &str = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+
+/// The key each call carried, with its headers.
+type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+
+/// Anthropic: a key named `empty` has no credit left, `wrong` sends a request
+/// it refuses for itself.
+async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) -> Response {
+    let key = headers["authorization"]
+        .to_str()
+        .unwrap()
+        .trim_start_matches("Bearer ")
+        .to_owned();
+    seen.lock().unwrap().push((key.clone(), headers));
+    let refusal = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"type":"error","error":{"type":"invalid_request_error","message":message}}),
+            ),
+        )
+            .into_response()
+    };
+    if key.starts_with("empty") {
+        return refusal(LOW);
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    if body["messages"][0]["content"] == "wrong" {
+        return refusal("messages.0: the text said: Your credit balance is too low");
+    }
+    Json(json!({
+        "id":"msg_1","type":"message","role":"assistant","model":body["model"],
+        "content":[{"type":"text","text":key}],"stop_reason":"end_turn",
+        "usage":{"input_tokens":1_000_000,"output_tokens":300_000,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0}
+    }))
+    .into_response()
+}
+
+struct Gateway {
+    state: Arc<AppState>,
+    url: String,
+    upstream: String,
+    seen: Seen,
+    client: reqwest::Client,
+    tasks: Vec<JoinHandle<()>>,
+    _directory: TempDir,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn serve(router: Router) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (url, task)
+}
+
+impl Gateway {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("models.dev.json"),
+            json!({"anthropic":{"models":{"claude-opus-5-6":{
+                "cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5}}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let seen = Seen::default();
+        let (upstream, first) = serve(
+            Router::new()
+                .route("/v1/messages", post(anthropic))
+                .with_state(seen.clone()),
+        )
+        .await;
+        let mut config = Config::default();
+        config.server.auth_dir = directory.path().join("accounts");
+        config.server.database = directory.path().join("calls.sqlite");
+        config.settings.strategy = douane::scheduler::Strategy::Manual;
+        let state = AppState::new(config, None).unwrap();
+        let (_, key) = state
+            .clients
+            .create(douane::clients::ClientPatch {
+                name: Some("tests".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (url, second) = serve(douane::router(state.clone())).await;
+        let headers = [(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        )];
+        Self {
+            state,
+            url,
+            upstream,
+            seen,
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .default_headers(headers.into_iter().collect())
+                .build()
+                .unwrap(),
+            tasks: vec![first, second],
+            _directory: directory,
+        }
+    }
+
+    /// Imports accounts through the dashboard's route, in the order they serve.
+    async fn import(&self, accounts: &[Value]) -> Vec<String> {
+        let mut ids = vec![];
+        for account in accounts {
+            let mut account = account.clone();
+            account["base_url"] = json!(format!("{}/v1", self.upstream));
+            let answer = self
+                .admin(reqwest::Method::POST, "/accounts/import", account)
+                .await;
+            ids.push(answer["accounts"][0]["id"].as_str().unwrap().to_owned());
+        }
+        self.admin(
+            reqwest::Method::PATCH,
+            "/settings",
+            json!({"account_order":{"claude":ids}}),
+        )
+        .await;
+        ids
+    }
+
+    async fn admin(&self, method: reqwest::Method, path: &str, body: Value) -> Value {
+        let request = self
+            .client
+            .request(method.clone(), format!("{}/admin/api{path}", self.url));
+        let request = if method == reqwest::Method::GET {
+            request
+        } else {
+            request.json(&body)
+        };
+        let answer = request.send().await.unwrap();
+        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+        answer.json().await.unwrap()
+    }
+
+    async fn message(&self, model: &str, text: &str) -> (u16, Option<u64>, Value) {
+        let answer = self
+            .client
+            .post(format!("{}/v1/messages", self.url))
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", "oauth-2025-04-20,context-1m-2025-08-07")
+            .json(&json!({"model":model,"max_tokens":16,
+                "messages":[{"role":"user","content":text}]}))
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status().as_u16();
+        let wait = answer
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()?.parse().ok());
+        (status, wait, answer.json().await.unwrap())
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap());
+        seen.into_iter().map(|(key, _)| key).collect()
+    }
+}
+
+fn key(name: &str) -> Value {
+    json!({"type":"claude","api_key":name,"name":name})
+}
+
+const OPUS: &str = "claude-opus-5-6";
+const DAY: u64 = 86_400;
+
+#[tokio::test]
+async fn an_empty_key_hands_over_to_the_next_account_and_rests_a_day() {
+    let gateway = Gateway::new().await;
+    let ids = gateway.import(&[key("empty-1"), key("full")]).await;
+    let (status, _, answer) = gateway.message(OPUS, "hi").await;
+    assert_eq!(
+        (status, &answer["content"][0]["text"]),
+        (200, &json!("full"))
+    );
+    assert_eq!(gateway.keys(), ["empty-1", "full"]);
+    // The next request does not ask the empty key again.
+    assert_eq!(gateway.message(OPUS, "hi").await.0, 200);
+    assert_eq!(gateway.keys(), ["full"]);
+    let accounts = gateway
+        .admin(reqwest::Method::GET, "/accounts", Value::Null)
+        .await;
+    let empty = accounts["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["id"] == ids[0].as_str())
+        .unwrap();
+    assert_eq!(empty["status"], "cooldown");
+}
+
+#[tokio::test]
+async fn empty_keys_ask_the_client_to_wait_until_credits_are_back() {
+    let gateway = Gateway::new().await;
+    let ids = gateway.import(&[key("empty-1"), key("empty-2")]).await;
+    // The first answer comes from the refused calls, the next from the rest
+    // those left: neither may look like an outage.
+    for asked in [2, 0] {
+        let (status, wait, answer) = gateway.message(OPUS, "hi").await;
+        assert_eq!(status, 429, "{answer}");
+        assert!(
+            wait.is_some_and(|wait| (DAY - 60..=DAY).contains(&wait)),
+            "{wait:?}"
+        );
+        assert_eq!(gateway.keys().len(), asked);
+    }
+    // A balance read after the refusal opens the key again, an older one
+    // or an empty one does not.
+    let now = time::OffsetDateTime::now_utc() + time::Duration::seconds(1);
+    for (minutes, left, asked) in [(-5, 200.0, 0), (0, 0.0, 0), (0, 200.0, 1)] {
+        let observed = (now + time::Duration::minutes(minutes))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        gateway
+            .admin(
+                reqwest::Method::PATCH,
+                "/settings",
+                json!({"api_credits":{&ids[0]:{"observed_at":observed,
+                    "remaining_usd":left,"limit_usd":200.0}}}),
+            )
+            .await;
+        assert_eq!(gateway.message(OPUS, "hi").await.0, 429);
+        assert_eq!(gateway.keys().len(), asked, "{minutes} {left}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_is_an_account_of_its_own() {
+    let gateway = Gateway::new().await;
+    let mail = "owner@example.com";
+    let ids = gateway
+        .import(&[
+            json!({"type":"claude","access_token":"session","email":mail,"name":"plan"}),
+            json!({"type":"claude","api_key":"one","email":mail,"name":"one"}),
+            json!({"type":"claude","api_key":"two","email":mail,"name":"two"}),
+            json!({"type":"claude","api_key":"one","email":mail,"name":"one again"}),
+            json!({"type":"claude","access_token":"sk-ant-api03-fixture","name":"named token"}),
+            json!({"type":"claude","api_key":"sk-ant-oat01-fixture","name":"named key"}),
+        ])
+        .await;
+    assert_eq!(ids[1], ids[3]);
+    let accounts = gateway
+        .admin(reqwest::Method::GET, "/accounts", Value::Null)
+        .await;
+    let accounts = accounts["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 5);
+    let is_key = |id: &str| accounts.iter().find(|a| a["id"] == id).unwrap()["api_key"] == true;
+    let keys: Vec<bool> = ids.iter().map(|id| is_key(id)).collect();
+    assert_eq!(keys, [false, true, true, true, true, false]);
+}
+
+#[tokio::test]
+async fn a_custom_anthropic_route_hands_over_too() {
+    let gateway = Gateway::new().await;
+    for name in ["empty-1", "full"] {
+        gateway
+            .admin(
+                reqwest::Method::POST,
+                "/accounts/import",
+                json!({"type":"openai_compatible","route":"reserve","dialect":"messages",
+                    "base_url":format!("{}/v1", gateway.upstream),"api_key":name,
+                    "models":[OPUS]}),
+            )
+            .await;
+    }
+    for _ in 0..2 {
+        let (status, _, answer) = gateway.message(&format!("reserve/{OPUS}"), "hi").await;
+        assert_eq!(
+            (status, &answer["content"][0]["text"]),
+            (200, &json!("full"))
+        );
+    }
+    let asked = gateway.keys();
+    assert!(
+        asked.iter().filter(|key| *key == "empty-1").count() <= 1,
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_request_stays_the_clients_to_read() {
+    let gateway = Gateway::new().await;
+    gateway.import(&[key("one"), key("two")]).await;
+    let (status, _, answer) = gateway.message(OPUS, "wrong").await;
+    assert_eq!(
+        (status, &answer["error"]["type"]),
+        (400, &json!("invalid_request_error"))
+    );
+    assert_eq!(gateway.keys(), ["one"]);
+}
+
+#[tokio::test]
+async fn only_a_subscription_is_sent_as_an_oauth_session() {
+    let gateway = Gateway::new().await;
+    let ids = gateway
+        .import(&[
+            key("paid"),
+            json!({"type":"claude","access_token":"session","name":"session"}),
+        ])
+        .await;
+    assert_eq!(gateway.message(OPUS, "hi").await.0, 200);
+    gateway
+        .admin(
+            reqwest::Method::PATCH,
+            &format!("/accounts/{}", ids[0]),
+            json!({"enabled":false}),
+        )
+        .await;
+    assert_eq!(gateway.message(OPUS, "hi").await.0, 200);
+    let seen = gateway.seen.lock().unwrap();
+    let betas = |index: usize| seen[index].1["anthropic-beta"].to_str().unwrap();
+    assert_eq!(
+        (seen[0].0.as_str(), betas(0)),
+        ("paid", "context-1m-2025-08-07")
+    );
+    assert!(!seen[0].1.contains_key("x-app"));
+    assert_eq!(seen[1].0, "session");
+    assert!(betas(1).contains("oauth-2025-04-20"));
+}
+
+#[tokio::test]
+async fn calls_come_off_the_recorded_balance() {
+    let gateway = Gateway::new().await;
+    let ids = gateway.import(&[key("full")]).await;
+    let id = &ids[0];
+    let now = time::OffsetDateTime::now_utc();
+    let text = |at: time::OffsetDateTime| {
+        at.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let expires = text(
+        (now + time::Duration::days(20))
+            .replace_nanosecond(0)
+            .unwrap(),
+    );
+    gateway
+        .admin(
+            reqwest::Method::PATCH,
+            "/settings",
+            json!({"api_credits":{id:{"observed_at":text(now - time::Duration::minutes(1)),
+                "expires_at":expires,"remaining_usd":150.0,"limit_usd":200.0}}}),
+        )
+        .await;
+    let quota = || async {
+        let answer = gateway
+            .admin(reqwest::Method::GET, "/quotas", Value::Null)
+            .await;
+        answer["quotas"][0].clone()
+    };
+    // Shown at once, without a read.
+    let before = quota().await;
+    assert_eq!(before["windows"][0]["remaining_percent"], 75.0);
+    assert_eq!(before["windows"][0]["reset_at"], expires);
+    // A million tokens in at 4 dollars and 300,000 out at 20 a million.
+    assert_eq!(gateway.message(OPUS, "hi").await.0, 200);
+    gateway.state.ledger.flush().await;
+    let refreshed = gateway
+        .admin(
+            reqwest::Method::POST,
+            "/quotas/refresh",
+            json!({"account_id":id}),
+        )
+        .await;
+    assert_eq!(refreshed["quotas"][0]["credits"][0]["remaining"], 140.0);
+    assert_eq!(
+        refreshed["quotas"][0]["windows"][0]["remaining_percent"],
+        70.0
+    );
+    // Neither usage nor resets were asked of Anthropic.
+    let resets = gateway
+        .admin(
+            reqwest::Method::GET,
+            &format!("/accounts/{id}/resets"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(resets["status"], "unsupported");
+    assert_eq!(gateway.keys(), ["full"]);
+}

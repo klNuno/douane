@@ -744,6 +744,7 @@ impl Eligibility<'_> {
         quota: Option<&crate::subscriptions::QuotaSnapshot>,
     ) -> Candidate {
         let now = self.now.unix_timestamp();
+        let credit_end = crate::api_credits::expiry(account, quota);
         let configured_order = self
             .settings
             .account_order
@@ -767,6 +768,9 @@ impl Eligibility<'_> {
                         )
                         .is_some()
             });
+        // No five-hour window paces an API key: its last day goes first.
+        let ending = credit_end
+            .is_some_and(|end| end > now && end - now <= crate::api_credits::LAST_STRETCH);
         Candidate {
             id: account.id.clone(),
             remaining_percent: quota.and_then(|q| {
@@ -777,7 +781,8 @@ impl Eligibility<'_> {
             weekly_reset: quota
                 .and_then(|q| q.weekly_reset())
                 .and_then(crate::subscriptions::parse_timestamp)
-                .map(|t| t.unix_timestamp()),
+                .map(|t| t.unix_timestamp())
+                .or(credit_end),
             five_hour_reset: quota
                 .filter(|_| {
                     self.settings
@@ -787,7 +792,7 @@ impl Eligibility<'_> {
                 .map(|t| t.unix_timestamp()),
             credits_only: quota.is_some_and(|q| q.credits_only(self.now)),
             rank: configured_order.and_then(|ids| ids.iter().position(|id| id == &account.id)),
-            preferred,
+            preferred: preferred || ending,
         }
     }
 }

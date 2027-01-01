@@ -197,6 +197,9 @@ pub async fn update_settings(
         }
     }
     *state.config.write().await = config;
+    if fields.contains_key("api_credits") {
+        state.refresh_credits().await;
+    }
     Json(json!(settings)).into_response()
 }
 pub async fn compatible_config(State(state): State<Arc<AppState>>) -> Json<Value> {

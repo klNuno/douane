@@ -7,6 +7,8 @@ export type Account = {
 	enabled: boolean; status: string; last_error?: string | null; updated_at?: string | null;
 	reserve_percent?: number | null; reserve_windows?: ReserveWindow[]; reserve_measured?: boolean | null; reserve_reached?: boolean;
 	quota_supported?: boolean;
+	/** Signs in with an API key, so it has credits instead of usage windows and resets. */
+	api_key?: boolean;
 	route?: string | null; base_url?: string | null; dialect?: Dialect | null; models?: string[];
 };
 export type Dialect = 'chat' | 'responses' | 'messages';
@@ -240,7 +242,7 @@ export function creditValue(value: number | null | undefined, unit: string) {
 	if (unit === '%') return new Intl.NumberFormat(locale(), { style: 'percent', maximumFractionDigits: 2 }).format(value / 100);
 	return `${new Intl.NumberFormat(locale(), { maximumFractionDigits: 2 }).format(value)} ${unit === 'credits' ? t('credit.credits') : unit}`;
 }
-const usageKeys: Record<string, StringKey> = { weekly: 'usage.weekly', 'codex weekly': 'usage.weekly', 'grok weekly': 'usage.weekly', monthly: 'usage.monthly', '5 hours': 'usage.fiveHours', 'five hour': 'usage.fiveHours', 'extra usage': 'usage.extra', 'additional usage': 'usage.extra', 'codex credits': 'usage.codexCredits', 'credit balance': 'usage.creditBalance', 'available paid credits': 'usage.availablePaidCredits', 'key spending cap': 'usage.keySpendingCap', 'applicable spending budget': 'usage.applicableSpendingBudget', 'effective budget': 'usage.effectiveBudget', 'free models daily': 'usage.freeModelsDaily', 'vibe code monthly quota': 'usage.vibeMonthly', 'premium requests': 'usage.premiumRequests', chat: 'usage.chat', completions: 'usage.completions' };
+const usageKeys: Record<string, StringKey> = { weekly: 'usage.weekly', 'codex weekly': 'usage.weekly', 'grok weekly': 'usage.weekly', monthly: 'usage.monthly', '5 hours': 'usage.fiveHours', 'five hour': 'usage.fiveHours', 'extra usage': 'usage.extra', 'additional usage': 'usage.extra', 'codex credits': 'usage.codexCredits', 'credit balance': 'usage.creditBalance', 'api credit': 'usage.apiCredit', 'available paid credits': 'usage.availablePaidCredits', 'key spending cap': 'usage.keySpendingCap', 'applicable spending budget': 'usage.applicableSpendingBudget', 'effective budget': 'usage.effectiveBudget', 'free models daily': 'usage.freeModelsDaily', 'vibe code monthly quota': 'usage.vibeMonthly', 'premium requests': 'usage.premiumRequests', chat: 'usage.chat', completions: 'usage.completions' };
 /** A display label for a quota label the server sends in English. */
 export function usageLabel(label: string) {
 	const key = usageKeys[label.toLowerCase()];

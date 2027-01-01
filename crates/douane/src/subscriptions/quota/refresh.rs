@@ -253,8 +253,9 @@ impl QuotaService {
                 .complete_refresh_at(id, &account, result, trigger, began)
                 .await;
         }
-        // Nothing to read: no request, and no error snapshot to show.
-        if !account.provider.reports_quota() {
+        // Nothing to read: no request, and no error snapshot to show. What an
+        // API key has left is worked out by `AppState::refresh_credit`.
+        if !account.provider.reports_quota() || account.api_key {
             return Err(SubscriptionError::Unsupported);
         }
         match self.oauth.credential(id).await {

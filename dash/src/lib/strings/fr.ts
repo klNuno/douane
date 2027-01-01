@@ -148,6 +148,7 @@ export const fr: Record<StringKey, string> = {
 	'usage.extra': 'Usage supplémentaire',
 	'usage.codexCredits': 'Crédits Codex',
 	'usage.creditBalance': 'Solde des crédits',
+	'usage.apiCredit': 'Crédits API',
 	'usage.availablePaidCredits': 'Crédits payants disponibles',
 	'usage.keySpendingCap': 'Plafond de dépenses de la clé',
 	'usage.applicableSpendingBudget': 'Budget de dépenses applicable',

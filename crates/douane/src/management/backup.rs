@@ -115,7 +115,14 @@ pub async fn restore(State(state): State<Arc<AppState>>, Json(body): Json<Value>
     };
     let accepted = !accounts.is_empty() || errors.is_empty();
     let mut settings_applied = false;
-    if let Some(configuration) = plan.configuration.filter(|_| accepted) {
+    if let Some(mut configuration) = plan.configuration.filter(|_| accepted) {
+        // A balance follows the account it was read for.
+        configuration.settings.api_credits = configuration
+            .settings
+            .api_credits
+            .into_iter()
+            .map(|(id, credit)| (renamed.get(&id).cloned().unwrap_or(id), credit))
+            .collect();
         if save_restored_settings(&state, configuration).await.is_err() {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,

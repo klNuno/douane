@@ -23,6 +23,7 @@ const accounts = [
 	account('acc-claude-home', 'claude', 'Home', { email: 'alex@example.com', subscription: tier('ultra', 'Claude Ultra', 20), reserve_percent: 5 }),
 	account('acc-claude-work', 'claude', 'Work', { email: 'alex.work@example.com', subscription: tier('ultra', 'Claude Ultra', 20) }),
 	account('acc-claude-studio', 'claude', 'Studio', { email: 'studio@example.com', subscription: tier('ultra', 'Claude Ultra', 20) }),
+	account('acc-claude-key', 'claude', 'Reserve key', { api_key: true, subscription: { ...tier('api', 'Claude API'), multiplier: null } }),
 	account('acc-claude-side', 'claude', 'Side', { email: 'side@example.com', subscription: tier('pro', 'Claude Pro') }),
 	// Off the Quotas page because the provider revoked the session.
 	account('acc-claude-old', 'claude', 'Old', { email: 'old@example.com', subscription: tier('pro', 'Claude Pro'), enabled: false, status: 'disabled', last_error: "the provider revoked this account's session; reconnect the account" }),
@@ -51,6 +52,9 @@ const quotas = [
 	}),
 	quota('acc-claude-work', [window('five-hour', '5 hours', 34, 1.4), window('weekly', 'Weekly', 22, 110), window('seven-day-opus', 'Opus weekly', 74, 110)]),
 	quota('acc-claude-studio', [window('five-hour', '5 hours', 88, 4.2), window('weekly', 'Weekly', 48, 20)]),
+	quota('acc-claude-key', [window('monthly', 'API credit', 73, 24 * 21)], {
+		credits: [{ id: 'api-credit', label: 'API credit', used: 54.2, limit: 200, remaining: 145.8, unit: 'USD', reset_at: at(24 * 21), unlimited: null, enabled: null }]
+	}),
 	quota('acc-claude-side', [window('five-hour', '5 hours', 60, 3.1), window('weekly', 'Weekly', 35, 90)]),
 	quota('acc-claude-spare', [window('five-hour', '5 hours', 100, 5), window('weekly', 'Weekly', 100, 150)]),
 	quota('acc-codex', [window('five-hour', '5 hours', 92, 3.9), window('weekly', 'Weekly', 77, 85)], {
@@ -278,7 +282,7 @@ const settings = {
 const resetResults = new Map();
 const resets = (id) => {
 	const owner = accounts.find((a) => a.id === id);
-	const ready = owner && ['claude', 'codex'].includes(owner.provider);
+	const ready = owner && !owner.api_key && ['claude', 'codex'].includes(owner.provider);
 	const used = (scope) => [...resetResults.entries()].some(([key, r]) => key.startsWith(`${id}:`) && r.outcome === 'reset' && r.scope === scope);
 	const kinds = id === 'acc-claude-home' ? [
 		{ scope: 'account', count: 1, next_expires_at: at(24 * 30), label: 'One full limit reset' },

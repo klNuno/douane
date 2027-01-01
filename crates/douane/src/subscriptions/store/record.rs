@@ -327,6 +327,9 @@ pub struct AccountSummary {
     /// filter. Absent for subscriptions; never a credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    /// See [`AccountCredential::api_key`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -355,6 +358,11 @@ pub struct AccountCredential {
     pub(crate) name: String,
     pub(crate) provider: SubscriptionProvider,
     pub(crate) access_token: String,
+    /// A Claude account that signs in with an Anthropic API key and spends
+    /// the key's prepaid credits: it serves the subscriptions' pool, but has
+    /// no OAuth session, usage windows or usage resets to ask about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) api_key: bool,
     pub(crate) refresh_token: Option<String>,
     /// Meta device credential, distinct from its minted inference key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +836,7 @@ impl AccountCredential {
             reserve_percent: self.reserve(),
             reserve_windows: self.reserve_windows(),
             route: self.route.clone(),
+            api_key: self.api_key,
             base_url: (self.provider == SubscriptionProvider::OpenaiCompatible)
                 .then(|| self.base_url.clone())
                 .flatten(),
