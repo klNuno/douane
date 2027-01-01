@@ -591,6 +591,7 @@ pub(crate) fn credit_spent(provider: SubscriptionProvider, body: &Value) -> bool
             [
                 "Your credit balance is too low",
                 "You have reached your specified API usage limits",
+                "You have reached your specified workspace API usage limits",
             ]
             .iter()
             .any(|sentence| message.starts_with(sentence))
