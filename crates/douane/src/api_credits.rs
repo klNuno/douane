@@ -9,8 +9,8 @@ use crate::{
     settings::ApiCredit,
     state::AppState,
     subscriptions::{
-        AccountCredential, QuotaCredits, QuotaSnapshot, QuotaWindow, now, parse_timestamp,
-        timestamp,
+        AccountCredential, QuotaCredits, QuotaSnapshot, QuotaWindow, SubscriptionProvider, now,
+        parse_timestamp, timestamp,
     },
 };
 use time::OffsetDateTime;
@@ -141,15 +141,16 @@ pub(crate) fn expiry(account: &AccountCredential, quota: Option<&QuotaSnapshot>)
 }
 
 impl AppState {
-    /// Estimates again what an API key has left. No request goes out.
-    pub(crate) async fn refresh_credit(&self, account: &AccountCredential) {
+    /// The recorded credit of an account and its running cycle. A balance
+    /// known to be back opens the account again.
+    async fn credit(&self, id: &str) -> (Option<ApiCredit>, Option<Cycle>) {
         let credit = self
             .config
             .read()
             .await
             .settings
             .api_credits
-            .get(&account.id)
+            .get(id)
             .cloned();
         let cycle = credit
             .as_ref()
@@ -157,8 +158,15 @@ impl AppState {
         if let Some(cycle) = &cycle
             && cycle.balance.is_some_and(|balance| balance > 0.0)
         {
-            self.accounts.reopen_credit(&account.id, cycle.since).await;
+            self.accounts.reopen_credit(id, cycle.since).await;
         }
+        (credit, cycle)
+    }
+
+    /// Estimates again what an API key has left. No request goes out.
+    pub(crate) async fn refresh_credit(&self, account: &AccountCredential) {
+        let _one = self.credit_refresh.lock().await;
+        let (credit, cycle) = self.credit(&account.id).await;
         let spent = match &cycle {
             Some(cycle) => self.ledger.spent_usd(&account.id, cycle.since).await,
             None => 0.0,
@@ -168,10 +176,14 @@ impl AppState {
             .await;
     }
 
-    /// Every API key, after the recorded balances changed.
+    /// Every account with API credits, after the recorded balances changed.
+    /// A key on a custom endpoint is only opened again: nothing prices its
+    /// calls.
     pub(crate) async fn refresh_credits(&self) {
         for summary in self.accounts.list().await {
-            if summary.api_key
+            if summary.provider == SubscriptionProvider::OpenaiCompatible {
+                self.credit(&summary.id).await;
+            } else if summary.api_key
                 && let Some(account) = self.accounts.get(&summary.id).await
             {
                 self.refresh_credit(&account).await;

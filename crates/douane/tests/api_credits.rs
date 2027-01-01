@@ -22,8 +22,8 @@ const LOW: &str = "Your credit balance is too low to access the Anthropic API. P
 /// The key each call carried, with its headers.
 type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
 
-/// Anthropic: a key named `empty` has no credit left, `wrong` sends a request
-/// it refuses for itself.
+/// Anthropic: a key named `empty` has no credit left, `unpaid` has a billing
+/// problem, and a `wrong` message is refused for itself.
 async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) -> Response {
     let key = headers["authorization"]
         .to_str()
@@ -42,6 +42,14 @@ async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) ->
     };
     if key.starts_with("empty") {
         return refusal(LOW);
+    }
+    if key == "unpaid" {
+        return (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({"type":"error","error":{"type":"billing_error",
+                "message":"There is an issue with your billing."}})),
+        )
+            .into_response();
     }
     let body: Value = serde_json::from_slice(&body).unwrap();
     if body["messages"][0]["content"] == "wrong" {
@@ -63,7 +71,7 @@ struct Gateway {
     seen: Seen,
     client: reqwest::Client,
     tasks: Vec<JoinHandle<()>>,
-    _directory: TempDir,
+    directory: TempDir,
 }
 
 impl Drop for Gateway {
@@ -128,7 +136,7 @@ impl Gateway {
                 .build()
                 .unwrap(),
             tasks: vec![first, second],
-            _directory: directory,
+            directory,
         }
     }
 
@@ -200,27 +208,29 @@ const DAY: u64 = 86_400;
 
 #[tokio::test]
 async fn an_empty_key_hands_over_to_the_next_account_and_rests_a_day() {
-    let gateway = Gateway::new().await;
-    let ids = gateway.import(&[key("empty-1"), key("full")]).await;
-    let (status, _, answer) = gateway.message(OPUS, "hi").await;
-    assert_eq!(
-        (status, &answer["content"][0]["text"]),
-        (200, &json!("full"))
-    );
-    assert_eq!(gateway.keys(), ["empty-1", "full"]);
-    // The next request does not ask the empty key again.
-    assert_eq!(gateway.message(OPUS, "hi").await.0, 200);
-    assert_eq!(gateway.keys(), ["full"]);
-    let accounts = gateway
-        .admin(reqwest::Method::GET, "/accounts", Value::Null)
-        .await;
-    let empty = accounts["accounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|account| account["id"] == ids[0].as_str())
-        .unwrap();
-    assert_eq!(empty["status"], "cooldown");
+    for name in ["empty-1", "unpaid"] {
+        let gateway = Gateway::new().await;
+        let ids = gateway.import(&[key(name), key("full")]).await;
+        let (status, _, answer) = gateway.message(OPUS, "hi").await;
+        assert_eq!(
+            (status, &answer["content"][0]["text"]),
+            (200, &json!("full"))
+        );
+        assert_eq!(gateway.keys(), [name, "full"]);
+        // The next request does not ask the empty key again.
+        assert_eq!(gateway.message(OPUS, "hi").await.0, 200);
+        assert_eq!(gateway.keys(), ["full"]);
+        let accounts = gateway
+            .admin(reqwest::Method::GET, "/accounts", Value::Null)
+            .await;
+        let empty = accounts["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|account| account["id"] == ids[0].as_str())
+            .unwrap();
+        assert_eq!(empty["status"], "cooldown");
+    }
 }
 
 #[tokio::test]
@@ -410,4 +420,86 @@ async fn calls_come_off_the_recorded_balance() {
         .await;
     assert_eq!(resets["status"], "unsupported");
     assert_eq!(gateway.keys(), ["full"]);
+}
+
+/// `expires_at` beside a key dates its credits, which come back.
+#[tokio::test]
+async fn a_key_outlives_the_date_it_came_with() {
+    let gateway = Gateway::new().await;
+    let mut dated = key("dated");
+    dated["expires_at"] = json!("2026-12-01T00:00:00Z");
+    gateway.import(&[dated]).await;
+    assert_eq!(gateway.message(OPUS, "hi").await.0, 200);
+    assert_eq!(gateway.keys(), ["dated"]);
+}
+
+#[tokio::test]
+async fn a_balance_read_in_the_future_is_refused() {
+    let gateway = Gateway::new().await;
+    let ids = gateway.import(&[key("full")]).await;
+    for (seconds, status) in [(30, 200), (3600, 400)] {
+        let observed = (time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let answer = gateway
+            .client
+            .patch(format!("{}/admin/api/settings", gateway.url))
+            .json(&json!({"api_credits":{&ids[0]:{"observed_at":observed,
+                "remaining_usd":10.0,"limit_usd":200.0}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn a_balance_opens_a_custom_route_again() {
+    let gateway = Gateway::new().await;
+    let answer = gateway
+        .admin(
+            reqwest::Method::POST,
+            "/accounts/import",
+            json!({"type":"openai_compatible","route":"reserve","dialect":"messages",
+                "base_url":format!("{}/v1", gateway.upstream),"api_key":"empty-1",
+                "models":[OPUS]}),
+        )
+        .await;
+    let id = answer["accounts"][0]["id"].as_str().unwrap();
+    let model = format!("reserve/{OPUS}");
+    for asked in [1, 0] {
+        assert_eq!(gateway.message(&model, "hi").await.0, 429);
+        assert_eq!(gateway.keys().len(), asked);
+    }
+    let observed = (time::OffsetDateTime::now_utc() + time::Duration::seconds(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    gateway
+        .admin(
+            reqwest::Method::PATCH,
+            "/settings",
+            json!({"api_credits":{id:{"observed_at":observed,
+                "remaining_usd":200.0,"limit_usd":200.0}}}),
+        )
+        .await;
+    assert_eq!(gateway.message(&model, "hi").await.0, 429);
+    assert_eq!(gateway.keys().len(), 1);
+}
+
+/// A release without API keys drops the mark when it writes the account.
+#[tokio::test]
+async fn a_stored_key_is_known_by_its_prefix() {
+    let gateway = Gateway::new().await;
+    let ids = gateway.import(&[key("sk-ant-api03-fixture")]).await;
+    let directory = gateway.directory.path();
+    let path = directory.join(format!("accounts/{}.json", ids[0]));
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["api_key"], true);
+    saved.as_object_mut().unwrap().remove("api_key");
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let mut config = Config::default();
+    config.server.auth_dir = directory.join("accounts");
+    config.server.database = directory.join("later.sqlite");
+    let state = AppState::new(config, None).unwrap();
+    assert!(state.accounts.list().await[0].api_key);
 }

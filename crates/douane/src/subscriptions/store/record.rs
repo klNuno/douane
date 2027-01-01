@@ -641,6 +641,17 @@ impl AccountCredential {
             })
     }
 
+    /// Knows a Claude API key by its prefix when the record does not say so:
+    /// releases before this kind of account took keys too, and drop the mark.
+    pub(super) fn mark_api_key(&mut self) {
+        if self.provider == SubscriptionProvider::Claude
+            && self.access_token.starts_with("sk-ant-api")
+        {
+            self.api_key = true;
+            self.expires_at = None;
+        }
+    }
+
     /// Import pre-typed account files. Refusal strings are normalized once.
     pub(super) fn migrate_quota(&mut self) {
         if self.quota.version != 0 {

@@ -565,14 +565,15 @@ async fn refusal(
         call.observe(value);
     }
     if let Some(value) = &parsed
-        && credit_spent(account.provider, last_status.as_u16(), value)
+        && (credit_spent(account.provider, last_status.as_u16(), value)
+            || (account.api_key && last_status == StatusCode::PAYMENT_REQUIRED))
     {
         call.fail(CREDIT_SPENT);
         tracing::warn!(
             provider = account.pool(),
             account = account.id,
             model = %model,
-            "the API credits of this account are used up"
+            "the API credits of this account are used up or unpaid"
         );
         let mut refusal = credit_refusal(received);
         refusal.budget_revision = Some(account.budget_revision);

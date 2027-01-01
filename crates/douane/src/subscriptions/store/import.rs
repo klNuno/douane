@@ -181,6 +181,7 @@ fn prepare_restore(
     let mut account: AccountCredential = serde_json::from_value(record)
         .map_err(|_| SubscriptionError::InvalidImport("invalid account record"))?;
     check_record(&account)?;
+    account.mark_api_key();
     account.quota = AccountQuota::new();
     account.quota.cleared_at = Some(now());
     account.budget_revision = rand::random();
@@ -582,7 +583,8 @@ pub(super) fn parse_import(
         )
         .or_else(|| text(token, &["subscriptionType", "plan_type"])),
         subscription,
-        expires_at: if provider == SubscriptionProvider::Meta {
+        // A key has no end of its own: a date beside it is its credits'.
+        expires_at: if api_key || provider == SubscriptionProvider::Meta {
             None
         } else {
             expires_at

@@ -55,6 +55,9 @@ pub struct AppState {
     pub(crate) signatures: std::sync::RwLock<crate::gemini_signatures::Signatures>,
     pub management_token: Option<String>,
     pub config_write: tokio::sync::Mutex<()>,
+    /// One estimate of API credits at a time, so an older one never lands
+    /// over the balance just recorded.
+    pub(crate) credit_refresh: tokio::sync::Mutex<()>,
     /// Which quota readings go to the pool chart history.
     pub quota_sampler: crate::quota_history::Sampler,
     /// Last background quota refresh started for an account near its reserve.
@@ -161,6 +164,7 @@ impl AppState {
             signatures: std::sync::RwLock::new(Default::default()),
             management_token,
             config_write: tokio::sync::Mutex::new(()),
+            credit_refresh: tokio::sync::Mutex::new(()),
             quota_sampler: Default::default(),
             reserve_refresh: Mutex::new(BTreeMap::new()),
             refused: Mutex::new(BTreeMap::new()),

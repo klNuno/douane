@@ -271,6 +271,15 @@ pub struct ApiCredit {
 }
 
 impl Settings {
+    /// Whether a credit balance is dated more than a minute from now. Checked
+    /// on a change only: a clock set back must not refuse the saved file.
+    pub(crate) fn credit_read_ahead(&self) -> bool {
+        let limit = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
+        self.api_credits.values().any(|credit| {
+            crate::subscriptions::parse_timestamp(&credit.observed_at).is_some_and(|at| at > limit)
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (id, credit) in &self.api_credits {
             use crate::subscriptions::parse_timestamp;
