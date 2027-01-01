@@ -1,5 +1,5 @@
 use super::*;
-use crate::subscriptions::cooldown::{Transport, classify_event};
+use crate::subscriptions::cooldown::{Transport, classify_event, credit_spent};
 use time::OffsetDateTime;
 /// Unwrap Cloud Code’s native response envelope.
 pub(super) fn unwrap_gemini(mut answer: Value) -> Value {
@@ -249,7 +249,13 @@ pub(super) async fn observe_frame(
                 .record(&account.id, prints);
         }
     }
-    if let Some(failure) = classify_event(
+    if body["type"] == "error"
+        && (credit_spent(account.provider, body)
+            || (account.api_key && body["error"]["type"] == "billing_error"))
+    {
+        call.call.status = StatusCode::TOO_MANY_REQUESTS.as_u16();
+        rest_spent(state, account, call, received).await;
+    } else if let Some(failure) = classify_event(
         account.provider,
         body,
         &call.call.model,
@@ -273,7 +279,7 @@ where
     S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
 {
     futures_util::stream::unfold(body, move |mut body| async move {
-        let chunk = next_chunk(&mut body, idle, "upstream stream interrupted").await?;
+        let chunk = next_chunk(&mut body, idle, INTERRUPTED).await?;
         Some((chunk, body))
     })
     .fuse()
@@ -337,9 +343,27 @@ enum StreamFormat {
     Translated(Box<Bridge>),
 }
 
+const INTERRUPTED: &str = "upstream stream interrupted";
+
+/// The type of the error that ends a stream. Claude Code gives up its turn on
+/// one it does not know, and asks again on an overload: it is told so when
+/// another try can succeed, on this account or, once it rests, the next.
+fn stream_error_type(from: Dialect, call: &Call, error: &str) -> &'static str {
+    let cut = [super::STOPPED, STALLED, INTERRUPTED, translate::ENDED_EARLY].contains(&error);
+    if from == Dialect::Messages && (cut || call.status == 429) {
+        "overloaded_error"
+    } else {
+        "upstream_error"
+    }
+}
+
 struct StreamRelay {
     upstream: Option<UpstreamBody>,
     frames: Frames,
+    /// The start of a native frame whose end has not come: sent whole, or
+    /// not at all when an error takes its place.
+    held: Vec<u8>,
+    from: Dialect,
     format: StreamFormat,
     call: CallGuard,
     state: Arc<AppState>,
@@ -364,16 +388,42 @@ impl StreamRelay {
             let mut output = self.encode(events, received).await?;
             match raw {
                 Some(chunk) if matches!(self.format, StreamFormat::Native) => {
-                    return Ok(Some(chunk));
+                    if let Some(whole) = self.whole_frames(chunk) {
+                        return Ok(Some(whole));
+                    }
                 }
                 Some(_) => self.detach_meta_tail(),
-                None => self.finish(&mut output).await?,
+                None => {
+                    self.finish(&mut output).await?;
+                    if !self.held.is_empty() {
+                        return Ok(Some(std::mem::take(&mut self.held).into()));
+                    }
+                }
             }
             if !output.is_empty() {
                 return Ok(Some(output.into()));
             }
         }
         Ok(None)
+    }
+
+    /// The bytes received up to the end of the last whole frame, for the
+    /// clients whose errors may take the place of a frame.
+    fn whole_frames(&mut self, chunk: Bytes) -> Option<Bytes> {
+        if self.from != Dialect::Messages {
+            return Some(chunk);
+        }
+        let open = self.frames.pending();
+        if open == 0 && self.held.is_empty() {
+            return Some(chunk);
+        }
+        self.held.extend_from_slice(&chunk);
+        let end = self.held.len() - open;
+        if end == 0 {
+            return None;
+        }
+        let rest = self.held.split_off(end);
+        Some(std::mem::replace(&mut self.held, rest).into())
     }
 
     async fn encode(
@@ -395,7 +445,11 @@ impl StreamRelay {
                 continue;
             }
             match &mut self.format {
-                StreamFormat::Native => {}
+                StreamFormat::Native => {
+                    if self.call.call.error.as_deref() == Some(CREDIT_SPENT) {
+                        return Err(CREDIT_SPENT.into());
+                    }
+                }
                 StreamFormat::MistralChat => {
                     if event["type"] == "__douane_stream_done" {
                         output.push_str("data: [DONE]\n\n");
@@ -437,7 +491,7 @@ impl StreamRelay {
             self.call.complete = true;
         }
         if !self.call.complete {
-            return Err("upstream stream closed before completion".into());
+            return Err(translate::ENDED_EARLY.into());
         }
         self.state.accounts.clear_error_for(&self.account).await;
         Ok(())
@@ -484,6 +538,8 @@ pub(super) fn stream_response(
     let relay = StreamRelay {
         upstream: Some(upstream),
         frames: Frames::default(),
+        held: Vec::new(),
+        from,
         format,
         call,
         state,
@@ -503,12 +559,21 @@ pub(super) fn stream_response(
         };
         let output = match next {
             Ok(output) => output?,
+            // The answer is whole: how its connection ends is no concern of
+            // the client, which would ask for it again.
+            Err(_)
+                if matches!(relay.format, StreamFormat::Native)
+                    && relay.call.complete
+                    && relay.call.call.error.is_none() =>
+            {
+                return None;
+            }
             Err(error) => {
                 // The bridge and frame readers return fixed diagnostic text.
                 relay.call.fail(&error);
                 relay.upstream.take();
-                let body =
-                    json!({"type":"error","error":{"type":"upstream_error","message":error}});
+                let kind = stream_error_type(relay.from, &relay.call.call, &error);
+                let body = json!({"type":"error","error":{"type":kind,"message":error}});
                 Bytes::from(format!("event: error\ndata: {body}\n\n"))
             }
         };

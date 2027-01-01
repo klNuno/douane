@@ -209,6 +209,36 @@ async fn a_stopping_douane_finishes_the_stream_in_flight() {
     assert_eq!(calls[0].error, None);
 }
 
+/// Claude Code ends the turn on an unknown error inside an answer and asks
+/// again on an overload, which the next douane then serves.
+#[tokio::test]
+async fn a_stopping_douane_has_claude_code_ask_again() {
+    let mut douane = start(1).await;
+    let mut stream = reqwest::Client::new()
+        .post(format!("{}/v1/messages", douane.url))
+        .bearer_auth(&douane.key)
+        .json(
+            &json!({"model":"slow/slow-model","stream":true,"max_tokens":16,
+            "messages":[{"role":"user","content":"hi"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+    stream.chunk().await.unwrap().unwrap();
+    douane.stop.take().unwrap().send(()).unwrap();
+    let mut rest = String::new();
+    while let Some(part) = tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+        .await
+        .expect("the stream ends after the grace period")
+        .unwrap()
+    {
+        rest.push_str(&String::from_utf8_lossy(&part));
+    }
+    assert!(rest.contains("overloaded_error"), "{rest}");
+    assert!(rest.contains("douane stopped"), "{rest}");
+}
+
 /// A request that outlasts the grace period ends before the supervisor's
 /// SIGKILL: the client reads why, the call is recorded, and douane returns
 /// so it can save its quotas and ledger.

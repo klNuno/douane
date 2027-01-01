@@ -580,13 +580,13 @@ struct Timing {
 /// Anthropic answers 400, as it does for a bad request, when the credits or
 /// the monthly spend limit behind an API key are used up. Only its sentence
 /// tells them apart, read from its start: the rest may quote the request.
-pub(crate) fn credit_spent(provider: SubscriptionProvider, status: u16, body: &Value) -> bool {
+/// Inside a stream the same error comes without a status.
+pub(crate) fn credit_spent(provider: SubscriptionProvider, body: &Value) -> bool {
     let error = error_object(body);
     matches!(
         provider,
         SubscriptionProvider::Claude | SubscriptionProvider::OpenaiCompatible
-    ) && status == 400
-        && error["type"] == "invalid_request_error"
+    ) && error["type"] == "invalid_request_error"
         && error["message"].as_str().is_some_and(|message| {
             [
                 "Your credit balance is too low",

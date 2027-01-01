@@ -13,6 +13,7 @@ use axum::{
     routing::post,
 };
 use douane::{settings::Config, state::AppState};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -43,6 +44,10 @@ async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) ->
     if key.starts_with("empty") {
         return refusal(LOW);
     }
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    if body["stream"] == true {
+        return stream(&key);
+    }
     if key == "unpaid" {
         return (
             StatusCode::PAYMENT_REQUIRED,
@@ -51,7 +56,6 @@ async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) ->
         )
             .into_response();
     }
-    let body: Value = serde_json::from_slice(&body).unwrap();
     if body["messages"][0]["content"] == "wrong" {
         return refusal("messages.0: the text said: Your credit balance is too low");
     }
@@ -62,6 +66,73 @@ async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) ->
             "cache_read_input_tokens":0,"cache_creation_input_tokens":0}
     }))
     .into_response()
+}
+
+/// An answer whose key may run dry on the way: the error then comes inside the
+/// stream, here cut in the middle of its frame.
+fn stream(key: &str) -> Response {
+    let event = |data: Value| {
+        format!(
+            "event: {}\ndata: {data}\n\n",
+            data["type"].as_str().unwrap()
+        )
+    };
+    let begun = event(
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message",
+        "role":"assistant","model":OPUS,"content":[],"usage":{"input_tokens":10,"output_tokens":1}}}),
+    ) + &event(json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"text","text":""}}))
+        + &event(json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"text_delta","text":key}}));
+    let end = match key {
+        "drained" => event(json!({"type":"error",
+            "error":{"type":"invalid_request_error","message":LOW}})),
+        "unpaid" => event(json!({"type":"error",
+            "error":{"type":"billing_error","message":"There is an issue with your billing."}})),
+        "refused" => event(json!({"type":"error",
+            "error":{"type":"invalid_request_error","message":"messages: too long"}})),
+        // The connection closes before the answer ends.
+        "cut" => String::new(),
+        _ => {
+            event(json!({"type":"content_block_stop","index":0}))
+                + &event(
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                    "usage":{"output_tokens":5}}),
+                )
+                + &event(json!({"type":"message_stop"}))
+        }
+    };
+    let (head, tail) = end.split_at(end.len() / 2);
+    let mut parts = vec![Ok(begun + head), Ok(tail.to_owned())];
+    if key == "dropped" {
+        parts.push(Err(std::io::Error::other("connection lost")));
+    }
+    sse(parts)
+}
+
+/// A Chat endpoint that starts an answer, then stops or reports its quota.
+async fn chat(body: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let begun = json!({"id":"c1","object":"chat.completion.chunk","model":body["model"],
+        "choices":[{"index":0,"delta":{"content":"Bon"},"finish_reason":null}]});
+    let mut parts = vec![Ok(format!("data: {begun}\n\n"))];
+    if body["model"] == "spent" {
+        let end = json!({"error":{"code":"insufficient_quota","message":"no quota left"}});
+        parts.push(Ok(format!("data: {end}\n\n")));
+    }
+    sse(parts)
+}
+
+fn sse(parts: Vec<Result<String, std::io::Error>>) -> Response {
+    let parts = futures_util::stream::iter(parts).then(|part| async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        part.map(Bytes::from)
+    });
+    (
+        [("content-type", "text/event-stream")],
+        axum::body::Body::from_stream(parts),
+    )
+        .into_response()
 }
 
 struct Gateway {
@@ -105,6 +176,7 @@ impl Gateway {
         let (upstream, first) = serve(
             Router::new()
                 .route("/v1/messages", post(anthropic))
+                .route("/v1/chat/completions", post(chat))
                 .with_state(seen.clone()),
         )
         .await;
@@ -193,6 +265,30 @@ impl Gateway {
         (status, wait, answer.json().await.unwrap())
     }
 
+    /// The events of a streamed answer, each one read whole.
+    async fn events(&self, model: &str) -> Vec<Value> {
+        let answer = self
+            .client
+            .post(format!("{}/v1/messages", self.url))
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({"model":model,"max_tokens":16,"stream":true,
+                "messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+        let text = answer.text().await.unwrap();
+        assert!(!text.contains("credit balance"), "{text}");
+        text.split_terminator("\n\n")
+            .map(|frame| {
+                let (event, data) = frame.split_once("\ndata: ").expect(frame);
+                let data: Value = serde_json::from_str(data).expect(frame);
+                assert_eq!(event.strip_prefix("event: "), data["type"].as_str());
+                data
+            })
+            .collect()
+    }
+
     fn keys(&self) -> Vec<String> {
         let seen = std::mem::take(&mut *self.seen.lock().unwrap());
         seen.into_iter().map(|(key, _)| key).collect()
@@ -230,6 +326,76 @@ async fn an_empty_key_hands_over_to_the_next_account_and_rests_a_day() {
             .find(|account| account["id"] == ids[0].as_str())
             .unwrap();
         assert_eq!(empty["status"], "cooldown");
+    }
+}
+
+/// Claude Code ends the turn on a balance error inside an answer and asks
+/// again on an overload: the next account then takes the conversation.
+#[tokio::test]
+async fn a_key_that_runs_dry_in_an_answer_has_the_client_ask_again() {
+    for name in ["drained", "unpaid"] {
+        let gateway = Gateway::new().await;
+        gateway.import(&[key(name), key("full")]).await;
+        let events = gateway.events(OPUS).await;
+        let last = events.last().unwrap();
+        assert_eq!(last["error"]["type"], "overloaded_error", "{events:?}");
+        assert_eq!(events[2]["delta"]["text"], name);
+        assert_eq!(events.len(), 4, "{events:?}");
+        // The key rests: the client's retry and the next turn go elsewhere.
+        for _ in 0..2 {
+            let events = gateway.events(OPUS).await;
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+            assert_eq!(events[2]["delta"]["text"], "full");
+        }
+        assert_eq!(gateway.keys(), [name, "full", "full"]);
+        let accounts = gateway
+            .admin(reqwest::Method::GET, "/accounts", Value::Null)
+            .await;
+        let accounts = accounts["accounts"].as_array().unwrap();
+        let dry = accounts.iter().find(|a| a["name"] == name).unwrap();
+        let rest = time::OffsetDateTime::parse(
+            dry["retry_at"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+            - time::OffsetDateTime::now_utc();
+        assert!(rest > time::Duration::hours(23), "{rest}");
+    }
+}
+
+/// An answer the connection cut is worth asking again, a request Anthropic
+/// refused is not.
+#[tokio::test]
+async fn only_an_answer_cut_short_is_asked_again() {
+    for (name, kind) in [
+        ("cut", json!("overloaded_error")),
+        ("refused", json!("invalid_request_error")),
+        // Its connection is lost once the answer is whole.
+        ("dropped", Value::Null),
+    ] {
+        let gateway = Gateway::new().await;
+        gateway.import(&[key(name)]).await;
+        let events = gateway.events(OPUS).await;
+        assert_eq!(events.last().unwrap()["error"]["type"], kind, "{events:?}");
+        gateway.state.ledger.flush().await;
+        let error = gateway.state.ledger.calls(1).await[0].error.clone();
+        assert_eq!(error.is_none(), name == "dropped", "{error:?}");
+    }
+    // The same through a translation.
+    let gateway = Gateway::new().await;
+    gateway
+        .admin(
+            reqwest::Method::POST,
+            "/accounts/import",
+            json!({"type":"openai_compatible","route":"chat","dialect":"chat",
+                "base_url":format!("{}/v1", gateway.upstream),"api_key":"one",
+                "models":["cut","spent"]}),
+        )
+        .await;
+    for model in ["chat/cut", "chat/spent"] {
+        let events = gateway.events(model).await;
+        let last = events.last().unwrap();
+        assert_eq!(last["error"]["type"], "overloaded_error", "{events:?}");
     }
 }
 

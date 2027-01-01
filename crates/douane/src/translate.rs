@@ -1140,6 +1140,11 @@ impl Frames {
         Ok(values)
     }
 
+    /// How many of the bytes read belong to a frame that is not whole yet.
+    pub fn pending(&self) -> usize {
+        self.buffer.len()
+    }
+
     pub fn finish(&mut self) -> Result<Vec<Value>, String> {
         if self.buffer.iter().all(u8::is_ascii_whitespace) {
             self.buffer.clear();
@@ -1155,6 +1160,8 @@ fn sse(event: Option<&str>, data: &Value) -> String {
         None => format!("data: {data}\n\n"),
     }
 }
+
+pub(crate) const ENDED_EARLY: &str = "upstream stream ended before a completion event";
 
 pub struct Bridge {
     from: Dialect,
@@ -1274,10 +1281,7 @@ impl Bridge {
         if self.finished {
             return Ok(String::new());
         }
-        let reason = self
-            .pending_finish
-            .clone()
-            .ok_or("upstream stream ended before a completion event")?;
+        let reason = self.pending_finish.clone().ok_or(ENDED_EARLY)?;
         self.finished = true;
         let final_chunk = self.chunk(json!({}), Some(&reason));
         match self.to {
