@@ -19,6 +19,7 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 
 const LOW: &str = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+const WORKSPACE_LIMIT: &str = "You have reached your specified workspace API usage limits. You will regain access on 2027-02-01 at 00:00 UTC.";
 
 /// The key each call carried, with its headers.
 type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
@@ -48,6 +49,9 @@ async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) ->
     if body["stream"] == true {
         return stream(&key);
     }
+    if key == "workspace-limit" {
+        return refusal(WORKSPACE_LIMIT);
+    }
     if key == "unpaid" {
         return (
             StatusCode::PAYMENT_REQUIRED,
@@ -58,6 +62,11 @@ async fn anthropic(State(seen): State<Seen>, headers: HeaderMap, body: Bytes) ->
     }
     if body["messages"][0]["content"] == "wrong" {
         return refusal("messages.0: the text said: Your credit balance is too low");
+    }
+    if body["messages"][0]["content"] == "wrong-workspace" {
+        return refusal(
+            "messages.0: the text said: You have reached your specified workspace API usage limits",
+        );
     }
     Json(json!({
         "id":"msg_1","type":"message","role":"assistant","model":body["model"],
@@ -87,6 +96,8 @@ fn stream(key: &str) -> Response {
     let end = match key {
         "drained" => event(json!({"type":"error",
             "error":{"type":"invalid_request_error","message":LOW}})),
+        "workspace-limit" => event(json!({"type":"error",
+            "error":{"type":"invalid_request_error","message":WORKSPACE_LIMIT}})),
         "unpaid" => event(json!({"type":"error",
             "error":{"type":"billing_error","message":"There is an issue with your billing."}})),
         "refused" => event(json!({"type":"error",
@@ -304,7 +315,7 @@ const DAY: u64 = 86_400;
 
 #[tokio::test]
 async fn an_empty_key_hands_over_to_the_next_account_and_rests_a_day() {
-    for name in ["empty-1", "unpaid"] {
+    for name in ["empty-1", "workspace-limit", "unpaid"] {
         let gateway = Gateway::new().await;
         let ids = gateway.import(&[key(name), key("full")]).await;
         let (status, _, answer) = gateway.message(OPUS, "hi").await;
@@ -333,7 +344,7 @@ async fn an_empty_key_hands_over_to_the_next_account_and_rests_a_day() {
 /// again on an overload: the next account then takes the conversation.
 #[tokio::test]
 async fn a_key_that_runs_dry_in_an_answer_has_the_client_ask_again() {
-    for name in ["drained", "unpaid"] {
+    for name in ["drained", "workspace-limit", "unpaid"] {
         let gateway = Gateway::new().await;
         gateway.import(&[key(name), key("full")]).await;
         let events = gateway.events(OPUS).await;
@@ -489,14 +500,16 @@ async fn a_custom_anthropic_route_hands_over_too() {
 
 #[tokio::test]
 async fn a_bad_request_stays_the_clients_to_read() {
-    let gateway = Gateway::new().await;
-    gateway.import(&[key("one"), key("two")]).await;
-    let (status, _, answer) = gateway.message(OPUS, "wrong").await;
-    assert_eq!(
-        (status, &answer["error"]["type"]),
-        (400, &json!("invalid_request_error"))
-    );
-    assert_eq!(gateway.keys(), ["one"]);
+    for prompt in ["wrong", "wrong-workspace"] {
+        let gateway = Gateway::new().await;
+        gateway.import(&[key("one"), key("two")]).await;
+        let (status, _, answer) = gateway.message(OPUS, prompt).await;
+        assert_eq!(
+            (status, &answer["error"]["type"]),
+            (400, &json!("invalid_request_error"))
+        );
+        assert_eq!(gateway.keys(), ["one"]);
+    }
 }
 
 #[tokio::test]
