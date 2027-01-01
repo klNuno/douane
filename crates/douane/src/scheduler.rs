@@ -30,7 +30,8 @@ pub struct Candidate {
     /// Place in the pool's chosen order (`Strategy::Manual`); unlisted accounts follow.
     pub rank: Option<usize>,
     /// Goes before the others whatever the strategy: `keep_fable` sends other
-    /// models to the accounts whose Fable week is used up.
+    /// models to the accounts whose Fable week is used up, and an API key
+    /// spends its last day of credits.
     pub preferred: bool,
 }
 

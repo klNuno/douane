@@ -37,6 +37,7 @@ impl AccountStore {
                 return Err(SubscriptionError::Storage);
             }
             private_file(&path)?;
+            account.mark_api_key();
             account.migrate_quota();
             account.project_quota();
             accounts.insert(account.id.clone(), account);

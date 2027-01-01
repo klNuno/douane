@@ -31,6 +31,7 @@ douane connects your Claude, ChatGPT (Codex), Antigravity, Muse Code, Grok, GitH
 | Provider | Connect with | Quotas |
 | --- | --- | --- |
 | Claude (Pro, Max) | OAuth in the dashboard, or credential import | Five-hour, weekly and weekly Opus windows, extra usage, banked resets |
+| Claude (API key with prepaid credits) | Import of `{"type":"claude","api_key":"...","name":"..."}` | [Credits left](#claude-api-credits), worked out from the calls |
 | Codex (ChatGPT plans) | OAuth in the dashboard, or credential import | Five-hour and weekly windows, credits, banked resets |
 | Muse Code (Meta subscription) | Meta device code in the dashboard, or credential import | Subscription windows observed in inference responses |
 | Antigravity (for Antigravity's own agent only) | Google OAuth once a client is configured, or import | Per-model quotas |
@@ -305,6 +306,16 @@ When an account is refused, it rests until the provider's own reset (its `retry-
 A reserve, set per account on the Accounts page or with `PATCH /admin/api/accounts/{id}` and `{"reserve_percent": 5}`, is a hard floor on the account's longest window (monthly over weekly over daily over five-hour): once that window reaches the floor, douane stops using the account, live conversations included, until it resets. To watch other windows, pick them on the Accounts page or send `"reserve_windows": ["five-hour", "weekly"]` (any of `five-hour`, `daily`, `weekly`, `monthly`; `[]` returns to the longest window): the account then stops as soon as one of them reaches the floor. Close to the floor, quotas are reread at most once a minute, so a burst can overshoot by a little.
 
 By default, the last 6 hours before a weekly reset lift the reserve and client shares on longer windows. Five-hour caps stay in force. Change the interval in Settings > End of the week or with `free_before_reset_hours` (0 to 168). Set it to 0 to disable this override. An account whose longest window is a month uses its monthly reset instead. Accounts with only shorter windows never get this override.
+
+### Claude API credits
+
+A Claude API key imported as `{"type":"claude","api_key":"...","name":"..."}` joins the Claude subscriptions: same model ids, same strategy, same client access. Anthropic gives a key no way to read its balance, so record the one its Console shows in `api_credits` (`PATCH /admin/api/settings`, which replaces the whole table):
+
+```json
+{"api_credits": {"<account id>": {"observed_at": "2027-01-01T18:00:00Z", "remaining_usd": 198.5, "limit_usd": 200, "expires_at": "2027-01-22T22:57:00Z"}}}
+```
+
+douane takes off what the calls it relays cost since, at the list prices of models.dev, and counts on the full amount again each month after `expires_at`. Under `reset-first` and `smart` the expiry counts as the account's reset; in the last 24 hours before it, the key goes before every other account, whatever the strategy, because no five-hour window paces it and unused credits are lost. The balance is an estimate (fast mode and calls made outside douane are not seen), so it never closes the account: when Anthropic answers that the credits are used up, the conversation goes on with another account and the key is asked again a day later. Keys on a custom endpoint hand over the same way.
 
 Banked resets for Claude and Codex appear on each account card. Claude grants two kinds: resets of the whole account, and resets of one model's week (Fable). Each kind has its own button with its count (Weekly, Fable); a click asks for confirmation and uses the one of that kind that expires first; `POST /admin/api/accounts/{id}/resets/redeem` takes `"scope": "account"` or `"model"`, and without it uses the one that expires first. Using one asks for confirmation, and a retried click reuses the same request id, so a double click cannot spend two.
 

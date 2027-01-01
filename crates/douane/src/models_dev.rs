@@ -53,9 +53,80 @@ pub(crate) struct Entry {
     pub efforts: Option<Vec<String>>,
     pub context: Option<u64>,
     pub output: Option<u64>,
+    pub price: Option<Price>,
     /// False for embedding, speech, transcription, image, video, reranking
     /// and realtime models, and for any model without text output.
     pub chat: bool,
+}
+
+/// List prices in dollars per million tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Rates {
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+}
+
+impl Rates {
+    /// A cache price left out is Anthropic's usual share of the input price.
+    fn parse(cost: &Value) -> Option<Self> {
+        let price = |key: &str| cost[key].as_f64().filter(|n| n.is_finite() && *n >= 0.0);
+        let input = price("input")?;
+        Some(Self {
+            input,
+            output: price("output")?,
+            cache_read: price("cache_read").unwrap_or(0.1 * input),
+            cache_write: price("cache_write").unwrap_or(1.25 * input),
+        })
+    }
+}
+
+/// What a model costs, with the dearer rates a long prompt pays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Price {
+    base: Rates,
+    /// Rates above a number of prompt tokens, shortest prompt first.
+    tiers: Vec<(u64, Rates)>,
+}
+
+impl Price {
+    fn parse(cost: &Value) -> Option<Self> {
+        let mut tiers: Vec<_> = cost["tiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tier| tier["tier"]["type"] == "context")
+            .filter_map(|tier| Some((tier["tier"]["size"].as_u64()?, Rates::parse(tier)?)))
+            .collect();
+        tiers.sort_by_key(|(size, _)| *size);
+        Some(Self {
+            base: Rates::parse(cost)?,
+            tiers,
+        })
+    }
+
+    /// The dollars of one Anthropic call. `input_tokens` counts cache reads
+    /// and writes, as the ledger stores it; the writes kept for an hour cost
+    /// twice the input price.
+    pub(crate) fn cost(&self, call: &crate::ledger::Call, hour_writes: u64) -> f64 {
+        let rates = self
+            .tiers
+            .iter()
+            .rev()
+            .find(|(size, _)| call.input_tokens > *size)
+            .map_or(&self.base, |(_, rates)| rates);
+        let fresh = call
+            .input_tokens
+            .saturating_sub(call.cache_read_tokens + call.cache_write_tokens);
+        let hour_writes = hour_writes.min(call.cache_write_tokens);
+        (fresh as f64 * rates.input
+            + call.output_tokens as f64 * rates.output
+            + call.cache_read_tokens as f64 * rates.cache_read
+            + (call.cache_write_tokens - hour_writes) as f64 * rates.cache_write
+            + hour_writes as f64 * 2.0 * rates.input)
+            / 1e6
+    }
 }
 
 /// The parsed catalog, providers by id and base URL.
@@ -140,6 +211,15 @@ impl Index {
         self.provider(account)?.get(upstream_id)
     }
 
+    /// What Anthropic's API charges for a model.
+    pub(crate) fn anthropic_price(&self, upstream_id: &str) -> Option<Price> {
+        self.providers
+            .get("anthropic")?
+            .get(upstream_id)?
+            .price
+            .clone()
+    }
+
     /// The effort list most catalog providers give `upstream_id`, for an
     /// endpoint the catalog does not list.
     pub(crate) fn shared_efforts(&self, upstream_id: &str) -> Option<&[String]> {
@@ -193,6 +273,7 @@ fn entry(row: &Value) -> Entry {
         efforts,
         context: positive(&row["limit"]["context"]),
         output: positive(&row["limit"]["output"]),
+        price: Price::parse(&row["cost"]),
         chat: row["type"].as_str().is_none_or(|t| t == "chat") && text_out,
     }
 }
@@ -415,6 +496,43 @@ mod tests {
     }
 
     #[test]
+    fn an_api_call_costs_its_list_price() {
+        let index = Index::parse(
+            json!({"anthropic":{"models":{
+                "claude-opus-5-6":{"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5}},
+                "claude-haiku-5-5":{"cost":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125,
+                    "tiers":[{"input":0.5,"output":2.5,"cache_read":0.05,"cache_write":0.625,
+                        "tier":{"type":"context","size":100000}}]}},
+                "claude-free":{}
+            }}})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let call = |input, read, write, output| crate::ledger::Call {
+            input_tokens: input,
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            output_tokens: output,
+            ..Default::default()
+        };
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} != {want}");
+        let opus = index.anthropic_price("claude-opus-5-6").unwrap();
+        close(opus.cost(&call(1_000_000, 0, 0, 1_000_000), 0), 24.0);
+        // 100k fresh, 600k read, 200k written for five minutes, 100k for an hour.
+        close(
+            opus.cost(&call(1_000_000, 600_000, 300_000, 0), 100_000),
+            0.4 + 0.12 + 1.0 + 0.8,
+        );
+        // A long prompt pays the dearer rates for the whole call.
+        let haiku = index.anthropic_price("claude-haiku-5-5").unwrap();
+        close(haiku.cost(&call(100_000, 0, 0, 0), 0), 0.01);
+        close(haiku.cost(&call(200_000, 0, 0, 100_000), 0), 0.1 + 0.25);
+        assert!(index.anthropic_price("claude-free").is_none());
+        assert!(index.anthropic_price("claude-unknown").is_none());
+    }
+
+    #[test]
     fn a_catalog_without_providers_is_not_used() {
         assert!(Index::parse(b"{}").is_none());
         assert!(Index::parse(b"[1,2]").is_none());
@@ -428,6 +546,7 @@ mod tests {
             efforts: Some(vec!["low".into(), "high".into()]),
             context: Some(128000),
             output: Some(4096),
+            price: None,
             chat: true,
         };
         let row =

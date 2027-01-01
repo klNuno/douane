@@ -577,6 +577,40 @@ struct Timing {
     google_retry: Option<OffsetDateTime>,
 }
 
+/// Anthropic answers 400, as it does for a bad request, when the credits or
+/// the monthly spend limit behind an API key are used up. Only its sentence
+/// tells them apart, read from its start: the rest may quote the request.
+pub(crate) fn credit_spent(provider: SubscriptionProvider, status: u16, body: &Value) -> bool {
+    let error = error_object(body);
+    matches!(
+        provider,
+        SubscriptionProvider::Claude | SubscriptionProvider::OpenaiCompatible
+    ) && status == 400
+        && error["type"] == "invalid_request_error"
+        && error["message"].as_str().is_some_and(|message| {
+            [
+                "Your credit balance is too low",
+                "You have reached your specified API usage limits",
+            ]
+            .iter()
+            .any(|sentence| message.starts_with(sentence))
+        })
+}
+
+/// Nothing says when credits come back, so the account is asked once a day.
+/// It is a quota, not a bill to settle: they return every month.
+pub(crate) fn credit_refusal(received: OffsetDateTime) -> Refusal {
+    let mut refusal = build_refusal(
+        RefusalKind::Quota,
+        Transport::Http,
+        QuotaScope::Global,
+        received,
+        Timing::default(),
+    );
+    refusal.retry_at = super::timestamp(received + Duration::days(1));
+    refusal
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_http(
     provider: SubscriptionProvider,

@@ -57,7 +57,7 @@ impl AppState {
             .is_some_and(|lowest| lowest <= reserve + 10.0);
         let stale = crate::subscriptions::parse_timestamp(&snapshot.updated_at)
             .is_none_or(|at| now - at > time::Duration::minutes(1));
-        if near && stale {
+        if near && stale && !account.api_key {
             self.refresh_soon(&account.id);
         }
         reserve_reached_in(Some(reserve), &windows, Some(snapshot), now, 0)
@@ -85,6 +85,25 @@ impl AppState {
         });
     }
 
+    /// A read of one account asked by hand, from its provider or, for an API
+    /// key, from what its calls cost.
+    pub(crate) async fn refresh_quota(&self, id: &str) {
+        if !self.refresh_known_credit(id).await {
+            let _ = self.quotas.refresh(id).await;
+        }
+    }
+
+    /// False when the account is not an API key.
+    async fn refresh_known_credit(&self, id: &str) -> bool {
+        match self.accounts.get(id).await.filter(|a| a.api_key) {
+            Some(account) => {
+                self.refresh_credit(&account).await;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// A read asked by hand, for one account or all of them: a failure shows
     /// at once.
     pub async fn refresh_quotas(&self, id: Option<&str>) {
@@ -104,7 +123,7 @@ impl AppState {
             .collect();
         stream::iter(ids)
             .for_each_concurrent(4, |id| async move {
-                let _ = self.quotas.refresh(&id).await;
+                self.refresh_quota(&id).await;
                 self.observe_usage(&id).await;
             })
             .await;
@@ -130,7 +149,9 @@ impl AppState {
             .await;
         stream::iter(ids)
             .for_each_concurrent(4, |id| async move {
-                if self.quotas.refresh_background(&id).await.is_some() {
+                if self.refresh_known_credit(&id).await
+                    || self.quotas.refresh_background(&id).await.is_some()
+                {
                     self.observe_usage(&id).await;
                 }
             })

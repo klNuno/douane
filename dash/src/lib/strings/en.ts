@@ -146,6 +146,7 @@ export const en = {
 	'usage.extra': 'Extra usage',
 	'usage.codexCredits': 'Codex credits',
 	'usage.creditBalance': 'Credit balance',
+	'usage.apiCredit': 'API credits',
 	'usage.availablePaidCredits': 'Available paid credits',
 	'usage.keySpendingCap': 'Key spending cap',
 	'usage.applicableSpendingBudget': 'Applicable spending budget',

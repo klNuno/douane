@@ -130,7 +130,7 @@ pub(super) async fn refresh_imported_accounts(state: &Arc<AppState>, accounts: &
     let worker = state.clone();
     tokio::spawn(async move {
         for id in ids {
-            let _ = worker.quotas.refresh(&id).await;
+            worker.refresh_quota(&id).await;
         }
     });
 }
@@ -388,7 +388,7 @@ pub async fn oauth_status(State(state): State<Arc<AppState>>, Path(id): Path<Str
                     let worker = state.clone();
                     let id = id.clone();
                     tokio::spawn(async move {
-                        let _ = worker.quotas.refresh(&id).await;
+                        worker.refresh_quota(&id).await;
                     });
                 }
             }
@@ -415,7 +415,7 @@ pub async fn oauth_callback(
             let worker = state.clone();
             let id = a.id.clone();
             tokio::spawn(async move {
-                let _ = worker.quotas.refresh(&id).await;
+                worker.refresh_quota(&id).await;
             });
             Json(json!({"account":a})).into_response()
         }

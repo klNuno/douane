@@ -141,6 +141,16 @@ impl QuotaService {
             .map(|reading| reading.snapshot.clone())
     }
 
+    /// Stores what Douane worked out of an API key's credits. An estimate
+    /// proves nothing about a refusal, so it lifts none.
+    pub(crate) async fn publish_credit(&self, snapshot: QuotaSnapshot) {
+        let _guard = self.transitions.lock().await;
+        self.cache
+            .write()
+            .await
+            .insert(snapshot.account_id.clone(), snapshot);
+    }
+
     pub(crate) fn supports(account: &AccountSummary) -> bool {
         account.provider.reports_quota()
             || (account.provider == SubscriptionProvider::OpenaiCompatible

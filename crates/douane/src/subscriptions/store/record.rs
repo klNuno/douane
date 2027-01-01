@@ -327,6 +327,9 @@ pub struct AccountSummary {
     /// filter. Absent for subscriptions; never a credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    /// See [`AccountCredential::api_key`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -355,6 +358,11 @@ pub struct AccountCredential {
     pub(crate) name: String,
     pub(crate) provider: SubscriptionProvider,
     pub(crate) access_token: String,
+    /// A Claude account that signs in with an Anthropic API key and spends
+    /// the key's prepaid credits: it serves the subscriptions' pool, but has
+    /// no OAuth session, usage windows or usage resets to ask about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) api_key: bool,
     pub(crate) refresh_token: Option<String>,
     /// Meta device credential, distinct from its minted inference key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -633,6 +641,17 @@ impl AccountCredential {
             })
     }
 
+    /// Knows a Claude API key by its prefix when the record does not say so:
+    /// releases before this kind of account took keys too, and drop the mark.
+    pub(super) fn mark_api_key(&mut self) {
+        if self.provider == SubscriptionProvider::Claude
+            && self.access_token.starts_with("sk-ant-api")
+        {
+            self.api_key = true;
+            self.expires_at = None;
+        }
+    }
+
     /// Import pre-typed account files. Refusal strings are normalized once.
     pub(super) fn migrate_quota(&mut self) {
         if self.quota.version != 0 {
@@ -828,6 +847,7 @@ impl AccountCredential {
             reserve_percent: self.reserve(),
             reserve_windows: self.reserve_windows(),
             route: self.route.clone(),
+            api_key: self.api_key,
             base_url: (self.provider == SubscriptionProvider::OpenaiCompatible)
                 .then(|| self.base_url.clone())
                 .flatten(),

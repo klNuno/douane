@@ -187,6 +187,12 @@ pub async fn update_settings(
     if let Err(e) = settings.validate() {
         return error(StatusCode::BAD_REQUEST, &e.to_string());
     }
+    if fields.contains_key("api_credits") && settings.credit_read_ahead() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "observed_at of an API credit is in the future",
+        );
+    }
     config.settings = settings.clone();
     if let Some(path) = &state.config_path {
         if config.save(path).await.is_err() {
@@ -197,6 +203,9 @@ pub async fn update_settings(
         }
     }
     *state.config.write().await = config;
+    if fields.contains_key("api_credits") {
+        state.refresh_credits().await;
+    }
     Json(json!(settings)).into_response()
 }
 pub async fn compatible_config(State(state): State<Arc<AppState>>) -> Json<Value> {

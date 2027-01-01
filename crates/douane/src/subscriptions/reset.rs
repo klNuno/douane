@@ -176,7 +176,7 @@ impl ResetManager {
             pending_request_id: None,
             error: None,
         };
-        if !supported(account.provider) {
+        if !supported(&account) {
             return Ok(status);
         }
         let key = native_key(&account);
@@ -261,7 +261,7 @@ impl ResetManager {
             return Err(ResetError::InvalidRequest);
         }
         let mut account = self.oauth.credential(id).await?;
-        if !supported(account.provider) {
+        if !supported(&account) {
             return Err(SubscriptionError::Unsupported.into());
         }
         if !account.enabled {
@@ -533,11 +533,11 @@ enum Previous {
     Completed(ResetOutcome),
 }
 
-fn supported(provider: SubscriptionProvider) -> bool {
+fn supported(account: &AccountCredential) -> bool {
     matches!(
-        provider,
+        account.provider,
         SubscriptionProvider::Claude | SubscriptionProvider::Codex
-    )
+    ) && !account.api_key
 }
 
 fn native_key(account: &AccountCredential) -> String {

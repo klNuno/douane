@@ -1,5 +1,7 @@
 use super::*;
-use crate::subscriptions::cooldown::{Transport, classify_http, google_refusal};
+use crate::subscriptions::cooldown::{
+    Transport, classify_http, credit_refusal, credit_spent, google_refusal,
+};
 use time::OffsetDateTime;
 
 /// On an auto model's answer: the id of the source that gave it.
@@ -173,6 +175,12 @@ async fn relay_request(
                 last_native = native;
                 last_reason = reason;
             }
+            Attempt::Spent => {
+                previous = Some(call);
+                last_status = StatusCode::TOO_MANY_REQUESTS;
+                last_native = None;
+                last_reason = Some(CREDIT_SPENT.into());
+            }
         }
     }
     if tried.is_empty() {
@@ -256,6 +264,8 @@ async fn first_retry(state: &AppState, tried: &[(String, String)]) -> Option<Off
     first
 }
 
+const CREDIT_SPENT: &str = "upstream API credits are used up";
+
 enum SuccessBody {
     Stream(UpstreamBody),
     Json(reqwest::Response),
@@ -264,6 +274,9 @@ enum SuccessBody {
 enum Attempt {
     Finish(Response),
     Retry(Option<Response>, Option<String>),
+    /// The credits behind the account's API key are used up: the client is
+    /// told to wait, not that its request is wrong.
+    Spent,
 }
 
 async fn send(
@@ -284,9 +297,19 @@ async fn send(
         ..
     } = upstream;
     let headers = &request.headers;
-    let mut retry_auth = account.provider != SubscriptionProvider::OpenaiCompatible;
+    let mut retry_auth =
+        account.provider != SubscriptionProvider::OpenaiCompatible && !account.api_key;
+    let price = account
+        .api_key
+        .then(|| state.model_catalog.index()?.anthropic_price(&request.model))
+        .flatten()
+        .filter(|_| !request.count_tokens);
+    if account.api_key && price.is_none() && !request.count_tokens {
+        tracing::warn!(model = %request.model, "no list price: this call will not come off the API credits");
+    }
     loop {
         let mut call = CallGuard::new(state.ledger.clone(), account, &request.model)
+            .priced(price.clone())
             .after(previous.take())
             .for_client(&state.clients, request.client.as_ref());
         let send = state
@@ -540,6 +563,22 @@ async fn refusal(
         .and_then(|body| serde_json::from_slice::<Value>(body).ok());
     if let Some(value) = &parsed {
         call.observe(value);
+    }
+    if let Some(value) = &parsed
+        && (credit_spent(account.provider, last_status.as_u16(), value)
+            || (account.api_key && last_status == StatusCode::PAYMENT_REQUIRED))
+    {
+        call.fail(CREDIT_SPENT);
+        tracing::warn!(
+            provider = account.pool(),
+            account = account.id,
+            model = %model,
+            "the API credits of this account are used up or unpaid"
+        );
+        let mut refusal = credit_refusal(received);
+        refusal.budget_revision = Some(account.budget_revision);
+        let _ = state.accounts.record_refusal(&account.id, refusal).await;
+        return Attempt::Spent;
     }
     let diagnostic = parsed.as_ref().and_then(crate::refusal::image_limit);
     // An Antigravity plan answers NOT_FOUND for a model it lacks

@@ -36,7 +36,8 @@
 		return { credit, percent, label, expired };
 	}
 	// A stored balance belongs to the account even if its API key is disabled.
-	let grants = $derived(accounts.filter(a => !hiddenAccountIds.has(a.id) && (
+	// A Claude API key shows with the subscriptions, with its calls taken off.
+	let grants = $derived(accounts.filter(a => !a.api_key && !hiddenAccountIds.has(a.id) && (
 		settings?.api_credits?.[a.id] || (a.provider === 'openai_compatible' && ['claude', 'openai'].includes(accountMark(a)))
 	)));
 	let nativeIds = $derived([...new Set(supported.map(a => a.provider))].sort((a, b) => (order.indexOf(a) < 0 ? 99 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 99 : order.indexOf(b)) || providerName(a).localeCompare(providerName(b))));
