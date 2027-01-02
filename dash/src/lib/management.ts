@@ -172,6 +172,8 @@ export const providerNames: Record<string, string> = {
 };
 /** The pool an account serves: its route for a custom endpoint, else its provider. */
 export function accountPool(account: Account) { return account.route || account.provider; }
+/** Keep API-key credit accounts at the bottom of subscription lists. */
+export function apiKeyLast(a: Pick<Account, 'api_key'>, b: Pick<Account, 'api_key'>) { return Number(!!a.api_key) - Number(!!b.api_key); }
 /** API hosts whose custom endpoints show their brand's mark. */
 const brandHosts: Record<string, string> = { 'api.anthropic.com': 'claude', 'api.openai.com': 'openai', 'api.mistral.ai': 'mistral', 'openrouter.ai': 'openrouter', 'api.fireworks.ai': 'fireworks' };
 /** The mark an account shows: its API host's brand for a custom endpoint, else its provider. */

@@ -9,15 +9,14 @@
 	import PrivateEmail from './private-email.svelte';
 	import AccountResets from './account-resets.svelte';
 	import EmptyState from './empty-state.svelte';
-	import { accountMark, providerName, formatDate, resetLabel, creditValue, usageLabel, privateLabel, accountStatus, accountWarning, type Account, type ApiCredit, type Quota, type Settings, type Provider, type HistorySeries, management } from '$lib/management';
+	import { accountMark, apiKeyLast, providerName, formatDate, resetLabel, creditValue, usageLabel, privateLabel, accountStatus, accountWarning, type Account, type ApiCredit, type Quota, type Settings, type Provider, type HistorySeries, management } from '$lib/management';
 	import { addDays, day, midnight } from '$lib/pool-format';
 	import { historyRequests } from '$lib/pool';
 	import { t } from '$lib/i18n.svelte';
-	let { accounts, hiddenAccountIds, quotas, providers = [], busy, refresh, resetUpdated, settings, manageAccounts, setup, stale = false }: { stale?: boolean; setup?: () => void; accounts: Account[]; hiddenAccountIds: ReadonlySet<string>; quotas: Quota[]; providers?: Provider[]; busy: string; refresh: (id?: string) => void; resetUpdated: () => Promise<void>; settings: Settings | null; manageAccounts: () => void } = $props();
+	let { accounts, hiddenAccountIds, quotas, providers = [], busy, refresh, resetUpdated, settings, manageAccounts, setup, stale = false, sort = $bindable<'name' | 'remaining'>('name') }: { stale?: boolean; setup?: () => void; sort?: 'name' | 'remaining'; accounts: Account[]; hiddenAccountIds: ReadonlySet<string>; quotas: Quota[]; providers?: Provider[]; busy: string; refresh: (id?: string) => void; resetUpdated: () => Promise<void>; settings: Settings | null; manageAccounts: () => void } = $props();
 	const TOOLBAR_GAP = 20;
 	let provider = $state('all');
 	let search = $state('');
-	let sort = $state('name');
 	const order = ['claude', 'codex', 'opencode_go', 'xai'];
 	// A compatible endpoint can have a billing API even though its group has no shared quota API.
 	let unreported = $derived(new Set(providers.filter(p => !p.quota).map(p => p.id)));
@@ -46,7 +45,7 @@
 	function matches(a: Account) {
 		return `${a.name} ${a.email ?? ''}`.toLowerCase().includes(search.toLowerCase());
 	}
-	let filtered = $derived(supported.filter(a => (all || a.provider === provider) && matches(a)).sort((a,b) => sort === 'remaining' ? (remaining(a.id) ?? 101) - (remaining(b.id) ?? 101) : a.name.localeCompare(b.name)));
+	let filtered = $derived(supported.filter(a => (all || a.provider === provider) && matches(a)).sort((a,b) => apiKeyLast(a, b) || (sort === 'remaining' ? (remaining(a.id) ?? 101) - (remaining(b.id) ?? 101) : a.name.localeCompare(b.name))));
 	let groups = $derived(nativeIds.map(id => ({ id, accounts: filtered.filter(a => a.provider === id) })).filter(group => group.accounts.length));
 	let filteredGrants = $derived((all || provider === apiTab ? grants : []).filter(matches)
 		.map(account => ({ account, ...reading(settings?.api_credits?.[account.id]) }))

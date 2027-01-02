@@ -150,3 +150,16 @@ test('an auto model is saved whole under its own id', async t => {
   assert.deepEqual(JSON.parse(options.body), { name: null, models: ['one/flash'] });
   assert.equal(autoIdOf(' Été  Flash v4.1 '), 'ete-flash-v4.1');
 });
+
+test('API credit accounts stay below subscriptions on the Accounts page', async () => {
+  const { default: AccountsView } = await server.ssrLoadModule('/src/lib/components/accounts-view.svelte');
+  const rows = [
+    { id: 'c1', provider: 'claude', name: 'Crédits API · alpha', enabled: true, status: 'ready', api_key: true },
+    { id: 's1', provider: 'claude', name: 'delaware', enabled: true, status: 'ready' },
+    { id: 'c2', provider: 'claude', name: 'Crédits API · beta', enabled: true, status: 'ready', api_key: true },
+    { id: 's2', provider: 'claude', name: 'andorre', enabled: true, status: 'ready' }
+  ];
+  const { body } = render(AccountsView, { props: { accounts: rows, hiddenAccountIds: new Set(), quotas: [], settings: {}, providers: [{ id: 'claude', quota: true }], busy: '' } });
+  const order = ['delaware', 'andorre', 'Crédits API · alpha', 'Crédits API · beta'].map(name => body.indexOf(name));
+  assert.ok(order.every((pos, i) => pos > (order[i - 1] ?? -1)), String(order));
+});

@@ -14,7 +14,7 @@
 	import EmptyState from './empty-state.svelte';
 	import AccountReserve from './account-reserve.svelte';
 	import EndpointEditor from './endpoint-editor.svelte';
-	import { providerName, quotaPools, formatDate, privateLabel, accountStatus, accountWarning, type Account, type EndpointPatch, type Quota, type ReserveWindow, type Settings, type Provider, type QuotaDisplay, type QuotaIdentity, type QuotaWindowChoice } from '$lib/management';
+	import { apiKeyLast, providerName, quotaPools, formatDate, privateLabel, accountStatus, accountWarning, type Account, type EndpointPatch, type Quota, type ReserveWindow, type Settings, type Provider, type QuotaDisplay, type QuotaIdentity, type QuotaWindowChoice } from '$lib/management';
 	import { t } from '$lib/i18n.svelte';
 	let { accounts, hiddenAccountIds, quotas, settings, providers, busy, connect, importFiles, toggle, toggleAccountVisibility, remove, rename, setReserve, updateEndpoint, refresh, setQuotaDisplay, setQuotaWindows, setQuotaIdentity }: { accounts: Account[]; hiddenAccountIds: ReadonlySet<string>; quotas: Quota[]; settings: Settings | null; providers: Provider[]; busy: string; connect: () => void; importFiles: (files: FileList) => void; toggle: (account: Account) => void; toggleAccountVisibility: (id: string) => void; remove: (account: Account) => void; rename: (account: Account, name: string) => Promise<void>; setReserve: (account: Account, reserve: number | null, windows: ReserveWindow[]) => Promise<boolean>; updateEndpoint: (account: Account, patch: EndpointPatch) => Promise<boolean>; refresh: (id?: string) => void; setQuotaDisplay: (provider: string, display: QuotaDisplay) => Promise<void>; setQuotaWindows: (provider: string, choice: QuotaWindowChoice) => Promise<void>; setQuotaIdentity: (pool: string, identity: QuotaIdentity) => Promise<boolean> } = $props();
 	let search = $state('');
@@ -24,7 +24,7 @@
 	let fileInput: HTMLInputElement;
 	let providerIds = $derived([...new Set(accounts.map(a => a.provider))]);
 	let filtered = $derived(accounts.filter(a => (provider === 'all' || !providerIds.includes(provider) || a.provider === provider) && `${a.name} ${a.provider} ${a.route ?? ''} ${a.email ?? ''}`.toLowerCase().includes(search.toLowerCase())));
-	let groups = $derived(providerIds.map(id => ({ id, accounts: filtered.filter(a => a.provider === id) })).filter(group => group.accounts.length));
+	let groups = $derived(providerIds.map(id => ({ id, accounts: filtered.filter(a => a.provider === id).sort(apiKeyLast) })).filter(group => group.accounts.length));
 </script>
 
 <header class="account-toolbar">
