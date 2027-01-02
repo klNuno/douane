@@ -135,3 +135,24 @@ test('API grants stay separate from subscription meters, including zero and disa
   assert.match(renderPage({}), /Offline/);
   assert.ok(tags(renderPage({}), 'meter').some(tag => !tag.includes('aria-valuenow')));
 });
+
+test('API credit accounts stay below subscriptions under every sort order', () => {
+  const accounts = [
+    { id: 'c2', provider: 'claude', name: 'Crédits API · beta', enabled: true, status: 'ready', api_key: true },
+    { id: 's2', provider: 'claude', name: 'delaware', enabled: true, status: 'ready' },
+    { id: 'c1', provider: 'claude', name: 'Crédits API · alpha', enabled: true, status: 'ready', api_key: true },
+    { id: 's1', provider: 'claude', name: 'andorre', enabled: true, status: 'ready' }
+  ];
+  const quotas = [
+    { account_id: 's1', windows: [{ id: 'weekly', label: 'Weekly', remaining_percent: 80 }] },
+    { account_id: 's2', windows: [{ id: 'weekly', label: 'Weekly', remaining_percent: 40 }] },
+    { account_id: 'c1', windows: [{ id: 'api-credits', label: 'API credits', remaining_percent: 100 }] },
+    { account_id: 'c2', windows: [{ id: 'api-credits', label: 'API credits', remaining_percent: 1 }] }
+  ];
+  const titles = sort => {
+    const body = render(View, { props: { accounts, hiddenAccountIds: new Set(), quotas, busy: '', settings: {}, sort, resetUpdated() {}, manageAccounts() {}, refresh() {} } }).body;
+    return [...body.matchAll(/<h3 class="account-title[^"]*">([\s\S]*?)<\/h3>/g)].map(([, inner]) => inner.replace(/<!--[\s\S]*?-->|<[^>]+>/g, '').trim());
+  };
+  assert.deepEqual(titles('name'), ['andorre', 'delaware', 'Crédits API · alpha', 'Crédits API · beta']);
+  assert.deepEqual(titles('remaining'), ['delaware', 'andorre', 'Crédits API · beta', 'Crédits API · alpha']);
+});
